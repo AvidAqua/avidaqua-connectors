@@ -1,0 +1,6 @@
+__pycache__/
+.DS_Store
+*.o
+*.su
+*.json
+!connectors/*/cases/*.json

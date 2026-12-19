@@ -1,0 +1,13 @@
+# Connector work
+
+- Read the task, CONTRIBUTING.md, include/aa_connector.h and the example first.
+  For ProfiLux, use GHL.md. A connector PR changes only its own directory.
+- Use original C99. No device SDK, libraries, heap allocation, mutable globals,
+  networking, logging, credentials, clocks, retries, writes or UI in the driver.
+  Use the supplied poll API. Ask before extending the contract.
+- Do not guess protocol fields or units. Use permitted vendor documentation
+  and synthetic transcripts. Do not upload private captures to an AI service.
+- Run `python3 lab.py test` locally. It uses only loopback. Never probe a
+  network or contact a controller unless its owner explicitly authorizes it.
+- Report tested and untested behavior separately. A human must review the
+  source and confirm contribution rights before signing off or submitting.

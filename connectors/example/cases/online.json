@@ -1,0 +1,7 @@
+{
+  "exchange": [["GET SERIAL", "DEMO-1"], ["GET TEMP", "25.1"], ["GET PH", "8.2"]],
+  "expect": {
+    "device_id": "DEMO-1",
+    "readings": [["t1", "Water", "temp_c", 25.1], ["p1", "pH", "ph", 8.2]]
+  }
+}

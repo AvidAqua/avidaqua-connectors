@@ -1,0 +1,4 @@
+{
+  "exchange": [["GET SERIAL", "DEMO-1"], ["GET TEMP", "25.1"], ["GET PH", "8.2x"]],
+  "expect": null
+}

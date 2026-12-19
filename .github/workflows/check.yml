@@ -1,0 +1,36 @@
+name: Connector checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check contributor sign-off
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          for commit in $(git rev-list --no-merges "$BASE..$HEAD_SHA"); do
+            author=$(git show -s --format='%an <%ae>' "$commit")
+            if ! git show -s --format='%(trailers:key=Signed-off-by,valueonly)' "$commit" | grep -Fx -- "$author"; then
+              echo "::error::Missing author sign-off on $commit. See CONTRIBUTING.md."
+              exit 1
+            fi
+          done
+      - name: C contract, transcripts and loopback TCP
+        env:
+          CC: clang
+          CFLAGS: -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all
+        run: python3 lab.py test
