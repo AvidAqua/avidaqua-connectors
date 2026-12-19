@@ -33,10 +33,15 @@ typedef struct {
     aa_reading readings[AA_MAX_READINGS];
 } aa_snapshot;
 
-// Connector API. Supply the part after "GET ". The reply lasts until the
-// next get. Return false on a missing, malformed or ambiguous reply.
+// Supply the part after "GET ": up to 95 uppercase letters, digits, spaces,
+// dots, underscores or brackets, starting with a letter. Consume the ASCII
+// reply before the next get. Return false on NULL or ambiguous data.
 const char *aa_get(aa_poll *poll, const char *query);
+// Identify once. Device and channel IDs allow letters, digits, dot, dash
+// and underscore. All strings must fit their fields including the final NUL.
 bool aa_identify(aa_poll *poll, const char *device_id);
+// One entry per stable channel. Use printable ASCII names. A failed call
+// invalidates the poll; use AA_UNAVAILABLE only for a known missing reading.
 bool aa_add(aa_poll *poll, const char *id, const char *name,
             aa_metric metric, aa_status status, double value);
 

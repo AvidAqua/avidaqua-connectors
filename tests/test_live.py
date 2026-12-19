@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the CLI against a scripted controller on the loopback interface."""
 
+import json
 import socket
 import subprocess
 import sys
@@ -53,6 +54,13 @@ class LiveTests(unittest.TestCase):
         result = self.exchange(["probe"], [(PROBE, b"ACK <24.", b"412>\r", b"\n")])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("24.412", result.stdout)
+        self.assertIn("type and unit unknown", result.stdout)
+
+    def test_probe_an_active_channel_without_scanning(self):
+        result = self.exchange(["probe", "--sensor", "3"],
+                               [(b"GET SENSOR[3] ACTVALUE\n", b"ACK <8.2>\n")])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Sensor 3: 8.2", result.stdout)
 
     def test_probe_rejects_bad_replies(self):
         for reply in (
@@ -85,3 +93,19 @@ class LiveTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn("25.1", result.stdout)
             self.assertFalse(path.exists())
+
+    def test_replay_points_to_the_first_difference(self):
+        case = json.loads(Path("connectors/example/cases/online.json").read_text())
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "example.json"
+            case["expect"]["readings"][1][3] = 8.3
+            path.write_text(json.dumps(case))
+            result = cli("replay", "example", path)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("p1: expected 8.3 ph, got 8.2 ph", result.stderr)
+
+            case["exchange"].append(["GET ORP", "300"])
+            path.write_text(json.dumps(case))
+            result = cli("replay", "example", path)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("stopped before GET ORP", result.stderr)

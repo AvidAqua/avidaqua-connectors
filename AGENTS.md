@@ -1,7 +1,9 @@
 # Connector work
 
-- Read the task, CONTRIBUTING.md, include/aa_connector.h and the example first.
-  For ProfiLux, use GHL.md. A connector PR changes only its own directory.
+- Read README.md, include/aa_connector.h and connectors/example first.
+  For ProfiLux, read issue #1 or ask the contributor for the verified fields.
+- Change only connectors/<id>/connector.c and its cases/*.json. The ID must
+  match `[a-z][a-z0-9_]{0,10}`. Export only `bool aa_<id>(aa_poll *poll)`.
 - Use original C99. No device SDK, libraries, heap allocation, mutable globals,
   networking, logging, credentials, clocks, retries, writes or UI in the driver.
   Use the supplied poll API. Ask before extending the contract.

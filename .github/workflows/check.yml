@@ -25,7 +25,7 @@ jobs:
           for commit in $(git rev-list --no-merges "$BASE..$HEAD_SHA"); do
             author=$(git show -s --format='%an <%ae>' "$commit")
             if ! git show -s --format='%(trailers:key=Signed-off-by,valueonly)' "$commit" | grep -Fx -- "$author"; then
-              echo "::error::Missing author sign-off on $commit. See CONTRIBUTING.md."
+              echo "::error::Missing author sign-off on $commit. See README.md."
               exit 1
             fi
           done

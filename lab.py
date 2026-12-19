@@ -17,7 +17,7 @@ import time
 
 ROOT = Path(__file__).resolve().parent
 DRIVERS = ROOT / "connectors"
-MAX_REPLY = 512
+MAX_REPLY = 512  # TCP bound also applies to the standalone, compiler-free probe.
 
 
 def compile_c(binary, *sources):
@@ -40,23 +40,16 @@ def build(folder, name):
 def poll(binary, exchange):
     with subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           text=True, encoding="ascii") as proc:
-        for line in proc.stdout:
-            if not line.startswith("GET "):
-                break
-            request = line.rstrip("\n")
-            if not re.fullmatch(r"GET [A-Z][A-Z0-9_\[\] .]{0,94}", request):
-                raise ValueError("invalid read request")
-            reply = exchange(request)
+        # aa_get owns the query grammar. Only relay single GET lines.
+        while (line := proc.stdout.readline()).startswith("GET "):
+            reply = exchange(line.rstrip("\n"))
             if reply is None:  # Simulate a lost connection at this request.
                 proc.stdin.close()
                 continue
-            if not (isinstance(reply, str) and 0 < len(reply) <= MAX_REPLY
-                    and reply.isascii() and reply.isprintable()):
-                raise ValueError("expected a single printable ASCII reply")
+            if not isinstance(reply, str) or "\n" in reply or "\r" in reply:
+                raise ValueError("expected one reply line")
             proc.stdin.write(reply + "\n")
             proc.stdin.flush()
-        else:
-            raise ValueError("connector exited without a result")
 
         rows = []
         for row in proc.stdout:
@@ -67,8 +60,24 @@ def poll(binary, exchange):
         if line == "REJECT\n" and not rows:
             return None
         if not line.startswith("OK\t") or not rows:
-            raise ValueError("invalid runner output")
+            raise ValueError("connector exited without a valid result")
         return {"device_id": line[3:].rstrip("\n"), "readings": rows}
+
+
+def difference(expected, actual):
+    if actual is None:
+        return "connector rejected the poll; expected readings"
+    if expected is None:
+        return "expected rejection, but the connector accepted the poll"
+    if expected["device_id"] != actual["device_id"]:
+        return "controller ID changed"
+    want, got = expected["readings"], actual["readings"]
+    for i, (target, reading) in enumerate(zip(want, got), 1):
+        if target[:2] != reading[:2]:
+            return f"reading {i}: channel ID or label changed"
+        if target != reading:
+            return f"{reading[0]}: expected {target[3]} {target[2]}, got {reading[3]} {reading[2]}"
+    return f"expected {len(want)} readings, got {len(got)}"
 
 
 def replay(binary, path, *, check_disconnects=False):
@@ -76,14 +85,16 @@ def replay(binary, path, *, check_disconnects=False):
     script = iter(case["exchange"])
 
     def respond(request):
-        expected, reply = next(script, (None, None))
+        expected, reply = next(script, ("end of case", None))
         if request != expected:
             raise ValueError(f"{path}: expected {expected!r}, got {request!r}")
         return reply
 
     result = poll(binary, respond)
-    if list(script) or result != case["expect"]:
-        raise ValueError(f"{path}: unconsumed requests or readings differ from expected")
+    for remaining in script:
+        raise ValueError(f"{path}: connector stopped before {remaining[0]}")
+    if result != case["expect"]:
+        raise ValueError(f"{path}: {difference(case['expect'], result)}")
     if result and check_disconnects:
         # Drop each reply in turn, including after the first good reading.
         for index, (request, _) in enumerate(case["exchange"]):
@@ -119,6 +130,8 @@ def test(folder):
 def live(args, folder):
     if not 1 <= args.port <= 65535:
         raise ValueError("port must be in 1..65535")
+    if args.command == "probe" and args.sensor < 0:
+        raise ValueError("sensor index must be non-negative")
     if args.command == "live" and args.record and args.record.resolve().is_relative_to(ROOT):
         raise ValueError("record outside this repository; raw captures contain private data")
     address = ipaddress.IPv4Address(args.host)
@@ -133,8 +146,8 @@ def live(args, folder):
 
         def exchange(request):
             sock.sendall((request + "\n").encode("ascii"))
-            line = bytearray()
-            while len(line) <= MAX_REPLY + 1:
+            line = b""
+            while b"\n" not in line:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError("poll deadline exceeded")
@@ -142,28 +155,30 @@ def live(args, folder):
                 chunk = sock.recv(1024)
                 if not chunk:
                     raise ValueError("connection closed before end of reply")
-                line.extend(chunk)
-                if b"\n" in chunk:
-                    if line.index(b"\n") != len(line) - 1:
-                        raise ValueError("unexpected data after reply")
-                    line.pop()
-                    reply = line.removesuffix(b"\r").decode("ascii")
-                    if len(reply) <= MAX_REPLY:
-                        history.append([request, reply])
-                        return reply
-                    break
-            raise ValueError("reply too long")
+                line += chunk
+                if len(line) > MAX_REPLY + 2:
+                    raise ValueError("reply too long")
+            body, _, extra = line.partition(b"\n")
+            if extra:
+                raise ValueError("unexpected data after reply")
+            reply = body.removesuffix(b"\r").decode("ascii")
+            if len(reply) > MAX_REPLY:
+                raise ValueError("reply too long")
+            history.append([request, reply])
+            return reply
 
         if args.command == "probe":
-            reply = exchange("GET SENSOR[0] ACTVALUE")
+            request = f"GET SENSOR[{args.sensor}] ACTVALUE"
+            reply = exchange(request)
             if not re.fullmatch(r"ACK <[+-]?[0-9]+(?:\.[0-9]+)?>", reply):
-                raise ValueError("no numeric ACK; check API access and sensor 0")
-            print(f"Sensor 0: {reply[5:-1]} (raw value, units not established)")
+                raise ValueError(f"No numeric reply. Try {request} in the GHL test console.")
+            print(f"Connected. Sensor {args.sensor}: {reply[5:-1]} (type and unit unknown)")
             return
 
         result = poll(binary, exchange)
         if not result:
-            raise ValueError("connector rejected poll")
+            last = history[-1][0] if history else "no requests"
+            raise ValueError(f"connector rejected the poll (last read: {last})")
         if args.record:
             fd = os.open(args.record, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as file:
@@ -181,6 +196,7 @@ def main():
     replay_cmd.add_argument("connector")
     replay_cmd.add_argument("case", type=Path)
     probe = commands.add_parser("probe", help="check a ProfiLux sensor read without a driver")
+    probe.add_argument("--sensor", type=int, default=0, help="known sensor index (default: 0)")
     run = commands.add_parser("live", help="poll one local controller once")
     run.add_argument("connector")
     run.add_argument("--record", type=Path, help="write a private transcript (includes IDs)")
@@ -201,5 +217,9 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+    except (TimeoutError, ConnectionRefusedError):
+        sys.exit("No reply. Check the controller IP, local network and read-only API access.")
+    except (KeyError, TypeError, IndexError) as exc:
+        sys.exit(f"Invalid case ({exc}). Compare it with connectors/example/cases/online.json.")
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         sys.exit(str(exc))
