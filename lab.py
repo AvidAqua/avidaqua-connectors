@@ -3,6 +3,7 @@
 """Compile and exercise the same C poll on a LAN connection or a transcript."""
 
 import argparse
+from contextlib import contextmanager
 import ipaddress
 import json
 import logging
@@ -16,7 +17,7 @@ import sys
 import tempfile
 import time
 
-from lab_mdns import browse_http, check_http_service
+from lab_mdns import PRIVATE_LANS, browse_http, check_http_service
 
 ROOT = Path(__file__).resolve().parent
 DRIVERS = ROOT / "connectors"
@@ -159,11 +160,12 @@ def discover_http(address, multicast):
     print(f"- Direct mDNS (`_http._tcp`): {result}")
 
 
-def websocket_read(ws, request, pattern):
-    """A text frame is one command. Ignore greetings, not unrelated traffic."""
+def websocket_read(ws, request, pattern, *, allow_greetings=False):
+    """A text frame is one command. Accept a single reply or an identical pair."""
     ws.send(request)
     deadline = time.monotonic() + 3
     answer = None
+    copies = 0
     for _ in range(8):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -177,41 +179,86 @@ def websocket_read(ws, request, pattern):
         if not isinstance(frame, str):
             raise ReportStopped("Expected a WebSocket text reply.")
         line = frame.rstrip("\r\n")
-        if re.fullmatch(r"greetings client #[0-9]+", line):
+        if allow_greetings and re.fullmatch(r"greetings client #[0-9]+", line):
             continue
         if line.startswith("server->count()"):
-            if line != "server->count() #1":
+            if not allow_greetings or line != "server->count() #1":
                 raise ReportStopped("Cannot isolate this WebSocket client.")
             continue
+        if GHL_NACK_REPLY.fullmatch(line):
+            raise ReportStopped("GET rejected (NACK).")
         if not pattern.fullmatch(line) or (answer is not None and line != answer):
-            raise ReportStopped("Unexpected WebSocket traffic or rejected GET.")
+            raise ReportStopped("Unexpected WebSocket reply.")
         # Some units send identical replies twice, others only once.
+        copies += 1
+        if copies > 2:
+            raise ReportStopped("Too many WebSocket replies.")
         if answer is None:
             answer = line
             deadline = time.monotonic() + GHL_FRAME_GRACE_SECONDS
     raise ReportStopped("Too many WebSocket replies.")
 
 
-def probe_coexistence(address, port, ws_port=80):
-    """Check alternating replies, not just two successful handshakes."""
+@contextmanager
+def ghl_websocket(address, ws_port):
     try:
         from websockets.exceptions import WebSocketException
         from websockets.sync.client import connect
     except ImportError:
-        print("- Coexistence: not run. Requires Python 3.11+ and websockets 17.4.")
+        print("- WebSocket check not run. Requires Python 3.11+ and websockets 17.4.")
         raise SystemExit(1) from None
 
     logger = logging.Logger("probe")
     logger.disabled = True  # Library diagnostics may include private data.
-    stage = "WebSocket connection"
     try:
         # Preconnect to the selected IP only; no proxy, redirects or reconnects.
         with socket.create_connection((str(address), ws_port), timeout=3) as transport, \
                 connect(f"ws://{address}:{ws_port}/ghl-api/", sock=transport, proxy=None,
                         compression=None, max_size=MAX_REPLY, logger=logger,
                         open_timeout=3, close_timeout=1, ping_interval=None) as ws:
+            yield ws
+    except WebSocketException:
+        raise ReportStopped("WebSocket unavailable or closed.") from None
+
+
+def check_quiet(ws):
+    """GHL can broadcast replies. Reject traffic between commands."""
+    try:
+        ws.recv(timeout=GHL_FRAME_GRACE_SECONDS)
+    except TimeoutError:
+        return
+    raise ReportStopped("Unsolicited WebSocket traffic.")
+
+
+def identify_ghl(address, ws_port=80):
+    """Require the GHL greeting before sending one read-only capability check."""
+    stage = "connection"
+    try:
+        with ghl_websocket(address, ws_port) as ws:
+            stage = "greeting"
+            hello = ws.recv(timeout=2)
+            if not isinstance(hello, str) or not re.fullmatch(r"greetings client #[0-9]+", hello.rstrip("\r\n")):
+                raise ReportStopped("Unexpected greeting.")
+            stage = "client count"
+            count = ws.recv(timeout=2)
+            if not isinstance(count, str) or count.rstrip("\r\n") != "server->count() #1":
+                raise ReportStopped("Cannot isolate this WebSocket client.")
+            check_quiet(ws)
+            stage = "switch read"
+            websocket_read(ws, "GET SWITCHCHANNEL[0] ACTSTATE", re.compile(r"ACK <[01](?:\.0+)?>"))
+    except (ReportStopped, OSError, EOFError, ValueError) as exc:
+        detail = str(exc) if isinstance(exc, ReportStopped) else "No usable reply."
+        return f"inconclusive at {stage}. {detail}"
+    return "ProfiLux-compatible greeting and switch reply."
+
+
+def probe_coexistence(address, port, ws_port=80):
+    """Check alternating replies, not just two successful handshakes."""
+    stage = "WebSocket connection"
+    try:
+        with ghl_websocket(address, ws_port) as ws:
             stage = "WebSocket firmware read"
-            firmware = websocket_read(ws, GHL_FIRMWARE, GHL_VERSION)
+            firmware = websocket_read(ws, GHL_FIRMWARE, GHL_VERSION, allow_greetings=True)
             print("- WebSocket before TCP: firmware read OK")
             stage = "TCP connection"
             with socket.create_connection((str(address), port), timeout=3) as sock:
@@ -227,13 +274,8 @@ def probe_coexistence(address, port, ws_port=80):
                 version, _ = read_field(sock, GHL_FIRMWARE, time.monotonic() + 3)
                 if version != firmware:
                     raise ReportStopped("Firmware replies did not match.")
-                try:
-                    ws.recv(timeout=GHL_FRAME_GRACE_SECONDS)
-                except TimeoutError:
-                    pass
-                else:
-                    raise ReportStopped("Extra WebSocket traffic after TCP read.")
-    except (ReportStopped, WebSocketException, OSError, EOFError, ValueError) as exc:
+                check_quiet(ws)
+    except (ReportStopped, OSError, EOFError, ValueError) as exc:
         detail = str(exc) if isinstance(exc, ReportStopped) else "No usable reply."
         print(f"- Coexistence: inconclusive at {stage}. {detail} No retry.")
         raise SystemExit(1) from None
@@ -438,9 +480,7 @@ def local_address(host):
         address = ipaddress.IPv4Address(host)
     except ipaddress.AddressValueError:
         raise ValueError("use a local IPv4 address without a port") from None
-    if not (address.is_loopback or address.is_link_local or any(
-            address in ipaddress.ip_network(net)
-            for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))):
+    if not (address.is_loopback or address.is_link_local or any(address in net for net in PRIVATE_LANS)):
         raise ValueError("use a local IPv4 address")
     return address
 
@@ -513,8 +553,11 @@ def main():
     discover = commands.add_parser("discover", help="browse local HTTP services by mDNS for 15 seconds")
     discover.add_argument("--known", nargs="+", metavar="IP", default=[],
                           help="compare known controller IPs locally and include private service details")
-    discover.add_argument("--direct", action="store_true",
-                          help="also ask each --known controller once by direct mDNS after browsing")
+    check = discover.add_mutually_exclusive_group()
+    check.add_argument("--direct", action="store_true",
+                       help="also ask each --known controller once by direct mDNS after browsing")
+    check.add_argument("--identify", action="store_true",
+                       help="check no-TXT candidates by WebSocket (only listed IPs with --known)")
     commands.add_parser("test", help="build and replay every connector")
     replay_cmd = commands.add_parser("replay", help="check one offline transcript")
     replay_cmd.add_argument("connector")
@@ -543,7 +586,7 @@ def main():
             parser.error("give each known controller address only once")
         if args.direct and not known:
             parser.error("--direct requires --known")
-        return browse_http(known, direct=args.direct)
+        return browse_http(known, direct=args.direct, identify=identify_ghl if args.identify else None)
     if args.command == "probe" and args.discover and args.sensor is not None:
         parser.error("use --discover alone or with --report or --coexist")
     with tempfile.TemporaryDirectory() as temp:

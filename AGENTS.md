@@ -2,18 +2,19 @@
 
 If asked to help with discovery, collect evidence first. No driver or PR yet.
 
-1. Use the latest `main`. Confirm permission for a 15-second mDNS browse.
-   Ask for the current local addresses of any known controllers and whether
-   the owner wants one direct mDNS question per listed controller as well.
-2. On Windows run `py lab.py discover --known <IP1> <IP2> --direct` once
-   (`python3` on macOS/Linux). Substitute only owner-provided local IPs.
-   Omit `--direct` for local comparison only. Without IPs use `py lab.py discover`.
-3. Give the full output to the owner for private review, including unknown
-   rows and any missing matches. Only the first table is for public issues.
-   Do not count direct replies as multicast discoveries.
-4. No sensor or coexistence test is needed for discovery. Only run those
-   separately if requested, following the README. Do not stop services,
-   change settings, retry failures or use an away address.
+1. Use a fresh copy of `main`, not a locally patched probe. Confirm permission
+   to install the optional WebSocket package and check the two controllers.
+   Reuse the home LAN addresses from the owner's last test, in the same order.
+   If unavailable, ask the owner before proceeding. Never use remote addresses.
+2. Follow the README's WebSocket setup. On Windows run once:
+   `.\.venv\Scripts\python.exe lab.py discover --known <IP1> <IP2> --identify`.
+   Replace the placeholders locally. Keep `--known` to limit the WebSocket
+   check to those two devices. For mDNS only, omit `--identify`.
+3. Give the owner the complete output starting at `### Local HTTP discovery`
+   for private review. Include skipped and inconclusive results. Names and
+   missing TXT records do not prove device type.
+4. Do not change settings, stop apps, retry, run `probe` or use `--coexist`.
+   Leave the TCP API alone. Do not publish private output.
 
 # Connector work
 

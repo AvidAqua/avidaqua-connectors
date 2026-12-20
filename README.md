@@ -30,11 +30,38 @@ services, not confirmed controllers.
 python3 lab.py discover --known 192.168.1.42 192.168.1.43
 ```
 
-The probe labels the addresses `GHL 1`, `GHL 2`, etc. in the order given.
-It checks both who sent the reply and which address the service advertised.
-This comparison is local. Add `--direct` to also send one mDNS question to
-each listed controller after the multicast test. Direct replies are separate.
+The probe uses the network adapter for each address and labels them `GHL 1`,
+`GHL 2`, etc. in order. It compares each sender with the advertised address.
 Keep the detailed section private: it includes service names and hostnames.
+Add `--direct` for a separate direct mDNS check of each listed controller.
+
+<details>
+<summary>Identify possible ProfiLux controllers without using the TCP API</summary>
+
+With permission, use `--identify` instead of `--direct`. On Windows with
+Python 3.11+, replace the example addresses with your controllers' local IPs:
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --only-binary=:all: websockets==17.4
+.\.venv\Scripts\python.exe lab.py discover --known 192.168.1.42 192.168.1.43 --identify
+```
+
+On macOS or Linux use `python3` instead of `py` and `.venv/bin/python`
+instead of `.venv\Scripts\python.exe`.
+
+With `--known`, only listed devices are eligible. Without it, `discover --identify`
+checks all eligible devices on your LAN (up to eight). It waits for the full
+15 seconds, then skips devices with an HTTP TXT record, even an empty one.
+It requires port 80 and a private IPv4 address that matches the sender.
+Names do not matter. This filter can miss controllers.
+
+The probe opens one WebSocket per candidate. Only after a GHL greeting and
+a single client count does it read switch channel 0 once. A match indicates
+ProfiLux compatibility, not an exact model. No writes, retries or connections
+to the TCP API on port 10002.
+
+</details>
 
 **For sensor readings**, enable [read-only GHL API access](https://www.aquariumcomputer.com/software/ghl-api/)
 (ProfiLux 4 firmware **7.52+** for serial number reads, ESP WiFi firmware
@@ -69,17 +96,12 @@ It opens one local WebSocket (`/ghl-api/` on port 80) and one TCP session
 closes both connections. It does not retry. A pass covers this short test,
 not continuous polling or multiple independent WebSocket clients.
 
-Only this test needs Python 3.11+ and the optional `websockets` package.
-On Windows, from the extracted folder:
+This uses the same Python 3.11+ environment as WebSocket identification.
+After the setup above, run on Windows:
 
 ```powershell
-py -m venv .venv
-.\.venv\Scripts\python.exe -m pip install --only-binary=:all: websockets==17.4
 .\.venv\Scripts\python.exe lab.py probe 192.168.1.42 --coexist
 ```
-
-On macOS or Linux use `python3` instead of `py` and `.venv/bin/python`
-instead of `.venv\Scripts\python.exe`.
 
 </details>
 

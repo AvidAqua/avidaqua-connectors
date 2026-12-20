@@ -8,40 +8,43 @@ import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import lab
-from lab_mdns import check_http_service
+from lab_mdns import _interfaces, check_http_service
 
 PEER = ("192.0.2.1", 5353)
 QUESTION = b"\x05_http\x04_tcp\x05local\x00\x00\x0c\x00\x01"
 QUERY = struct.pack("!6H", 0, 0, 1, 0, 0, 0) + QUESTION
 PTR = b"\xc0\x0c"  # Points at the name in QUESTION.
+WIFI = "192.168.4.7"
 
 
 def record(owner, kind, data, ttl=10):
     return owner + struct.pack("!HHIH", kind, 1, ttl, len(data)) + data
 
 
-def response():
-    header = struct.pack("!6H", 0, 0x8400, 1, 1, 0, 3)
+def response(ip=PEER[0], port=80, txt=b"\x09brand=GHL\x0bname=SECRET"):
+    header = struct.pack("!6H", 0, 0x8400, 1, 1, 0, 2 + (txt is not None))
     instance = b"\x0bGHL-PRIVATE" + PTR
     host = b"\x0dProfiLux-HOME\x05local\x00"
     # Compress the service owner by pointing to the PTR answer's instance.
     owner = struct.pack("!H", 0xc000 + len(header + QUESTION + PTR) + 10)
     return (header + QUESTION + record(PTR, 12, instance)
-            + record(owner, 33, struct.pack("!3H", 0, 0, 80) + host)
-            + record(owner, 16, b"\x09brand=GHL\x0bname=SECRET")
-            + record(host, 1, socket.inet_aton(PEER[0])))
+            + record(owner, 33, struct.pack("!3H", 0, 0, port) + host)
+            + (record(owner, 16, txt) if txt is not None else b"")
+            + record(host, 1, socket.inet_aton(ip)))
 
 
 class DiscoveryTests(unittest.TestCase):
-    def browse(self, *responses, busy=False, known=(), direct=False):
+    def browse(self, *responses, busy=False, known=(), direct=False, identify=False, expected=()):
         argv = ["lab.py", "discover"]
         if known:
             argv.extend(["--known", *known])
         if direct:
             argv.append("--direct")
+        if identify:
+            argv.append("--identify")
         now = 0.0
         sent = []
         packets = iter(responses)
@@ -57,17 +60,22 @@ class DiscoveryTests(unittest.TestCase):
 
         with patch.object(sys, "argv", argv), patch("lab_mdns.time.monotonic", lambda: now), \
                 patch("lab_mdns.socket.socket") as udp, \
+                patch("lab.identify_ghl") as check, \
                 patch("lab.socket.create_connection") as tcp, redirect_stdout(StringIO()) as report:
             sock = udp.return_value.__enter__.return_value
+            sock.getsockname.return_value = (WIFI, 12345)
+            check.side_effect = lambda ip: "compatible" if now == 15 else self.fail("early GET")
             if busy:
                 sock.bind.side_effect = [OSError("PRIVATE"), None]
             sock.recvfrom.side_effect = receive
             sock.sendto.side_effect = lambda query, dest: sent.append((now, query, dest))
             lab.main()
             tcp.assert_not_called()
-            self.assertEqual(udp.call_count, 1 + (len(known) if direct else 0))
+            self.assertEqual([str(c.args[0]) for c in check.call_args_list], list(expected))
+            routes = list(known) or (["192.0.2.1"] if sys.platform == "win32" else [])
+            self.assertEqual(udp.call_count, len(routes) + 1 + (len(known) if direct else 0))
             udp.assert_called_with(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.connect.assert_not_called()
+            self.assertEqual(sock.connect.call_args_list, [call((ip, 5353)) for ip in routes])
             self.assertEqual(sent[:4], [(t, QUERY, ("224.0.0.251", 5353)) for t in (0, 1, 3, 7)])
             if direct:
                 self.assertEqual([s[1:] for s in sent[4:]], [(QUERY, (ip, 5353)) for ip in known])
@@ -75,10 +83,68 @@ class DiscoveryTests(unittest.TestCase):
             else:
                 self.assertEqual(len(sent), 4)
                 self.assertEqual(now, 15)
+            local = socket.inet_aton(WIFI) if routes else bytes(4)
+            sock.setsockopt.assert_any_call(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, local)
             if not busy:
                 sock.setsockopt.assert_any_call(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
-                                                socket.inet_aton("224.0.0.251") + bytes(4))
+                                                socket.inet_aton("224.0.0.251") + local)
         return report.getvalue()
+
+    @patch("lab_mdns.sys.platform", "win32")
+    def test_windows_pins_membership_and_outbound_adapter_even_without_known_ips(self):
+        self.browse()
+        self.browse(busy=True)
+        self.browse(known=["192.168.4.42", "192.168.4.43"])
+        with patch("lab_mdns._route_ip", side_effect=OSError):
+            self.assertEqual(_interfaces([]), [bytes(4)])
+
+    def test_one_adapter_per_distinct_route(self):
+        lan, wifi = socket.inet_aton("10.1.1.5"), socket.inet_aton(WIFI)
+        peers = [socket.inet_aton(f"192.168.4.{i}") for i in range(1, 5)]
+        with patch("lab_mdns._route_ip", side_effect=[OSError, wifi, lan, wifi]):
+            self.assertEqual(_interfaces(peers), [lan, wifi])
+
+    def test_identify_checks_both_names_once_after_browse_in_known_order(self):
+        a, b, other = "192.168.4.42", "192.168.4.43", "192.168.4.44"
+        first = (response(a, txt=None), (a, 5353))
+        plain = response(b, txt=None).replace(b"GHL-PRIVATE", b"KitchenTank").replace(
+            b"ProfiLux-HOME", b"MyHomeDisplay")
+        packets = ((plain, (b, 5353)), first, first, (response(other, txt=None), (other, 5353)))
+        self.browse(*packets)
+        public = self.browse(*packets, identify=True, expected=[b, a, other])
+        self.assertNotIn("kitchen", public.lower())
+        self.assertNotIn("display", public.lower())
+        report = self.browse(*packets, known=[a, b], identify=True, expected=[a, b])
+        self.assertIn("HTTP services observed: 3", report)
+        self.assertIn("GHL 1: compatible", report)
+        self.assertIn("GHL 2: compatible", report)
+        for ip in (a, b, other, WIFI):
+            self.assertNotIn(ip, report)
+
+    def test_identify_ignores_any_http_txt_even_empty_or_in_a_late_packet(self):
+        ip = "192.168.4.42"
+        peer = (ip, 5353)
+        header = struct.pack("!6H", 0, 0x8400, 0, 1, 0, 0)
+        for txt in (b"", b"\0", b"\x09brand=GHL", b"\x07other=1", b"\xff"):
+            late = header + record(b"\x0bGHL-PRIVATE" + QUESTION[:-4], 16, txt)
+            report = self.browse((response(ip, txt=None), peer), None, None, None,
+                                 (late, peer), identify=True)
+            self.assertIn("HTTP TXT record present", report)
+
+    def test_identify_requires_matching_private_sender_port_and_ptr(self):
+        a, b = "192.168.4.42", "192.168.4.43"
+        self.browse((response(a, txt=None), (b, 5353)), (response(a, 443, None), (a, 5353)),
+                    (response(txt=None), PEER), identify=True)
+        self.browse((response(b, txt=None), (b, 5353)), known=[a], identify=True)
+        report = self.browse((response(a, txt=None), (a, 5353)), (response(b), (b, 5353)),
+                             identify=True, expected=[a])
+        self.assertNotIn("PRIVATE", report)
+        self.assertNotIn(a, report)
+
+    def test_too_many_candidates_require_an_explicit_subset(self):
+        ips = [f"10.1.1.{i}" for i in range(1, 10)]
+        packets = [(response(ip, txt=None), (ip, 5353)) for ip in ips]
+        self.assertIn("Limit the check", self.browse(*packets, identify=True))
 
     def test_matches_sender_and_advertised_ip_separately_across_quiet_intervals(self):
         known = ["192.168.4.42", "192.168.4.43", "192.168.4.44"]

@@ -3,7 +3,7 @@
 
 import socket
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from io import StringIO
@@ -16,10 +16,71 @@ except ImportError:
     serve = None
 
 HOST = "127.0.0.1"
+HELLO = ["greetings client #3", "server->count() #1"]
+SWITCH = "GET SWITCHCHANNEL[0] ACTSTATE"
+
+
+class IdentificationTests(unittest.TestCase):
+    def identify(self, frames, *, sent=False):
+        with patch("lab.ghl_websocket") as session:
+            ws = session.return_value.__enter__.return_value
+            ws.recv.side_effect = frames
+            result = lab.identify_ghl(HOST)
+            session.assert_called_once_with(HOST, 80)
+            if sent:
+                ws.send.assert_called_once_with(SWITCH)
+            else:
+                ws.send.assert_not_called()
+            for private in (HOST, "PRIVATE", "ACK <", "client #"):
+                self.assertNotIn(private, result)
+            return result
+
+    def test_no_get_on_foreign_busy_or_ambiguous_socket(self):
+        for frames in ([TimeoutError], ["PRIVATE"], [b"greetings client #1"], ["ACK <1>"],
+                       [HELLO[0], TimeoutError], [HELLO[0], "server->count() #2"],
+                       [*HELLO, "ACK <1>"]):
+            self.assertIn("inconclusive", self.identify(frames))
+
+    def test_only_binary_switch_states_in_text_replies_match(self):
+        for state in ("0", "1", "0.000", "1.0"):
+            result = self.identify([*HELLO, TimeoutError, f"ACK <{state}>", TimeoutError], sent=True)
+            self.assertIn("ProfiLux-compatible", result)
+        for bad in (["NACK (-101)"], [b"ACK <1>"], [TimeoutError], ["ACK <7.52>"],
+                    ['ACK <"PRIVATE">'], ["ACK <1>", "ACK <0>"], ["ACK <1>"] * 3,
+                    ["ACK <1>", "server->count() #2"]):
+            result = self.identify([*HELLO, TimeoutError, *bad, TimeoutError], sent=True)
+            self.assertIn("inconclusive", result)
+
+    def test_first_connection_failure_is_local_to_that_candidate(self):
+        with patch("lab.ghl_websocket", side_effect=OSError("PRIVATE")):
+            result = lab.identify_ghl(HOST)
+            self.assertIn("inconclusive at connection", result)
+            self.assertNotIn("PRIVATE", result)
 
 
 @unittest.skipUnless(serve, "optional websockets package not installed")
 class CoexistenceTests(unittest.TestCase):
+    def test_identification_opens_only_one_websocket_and_sends_only_one_get(self):
+        events = []
+
+        def websocket(ws):
+            events.append(ws.request.path)
+            for line in HELLO:
+                ws.send(line)
+            events.append(ws.recv(timeout=3))
+            ws.send("ACK <1>")
+            ws.send("ACK <1>")
+            events.extend(ws)
+
+        with ThreadPoolExecutor(max_workers=1) as pool, serve(websocket, HOST, 0) as server, \
+                patch("lab.socket.create_connection", wraps=socket.create_connection) as connect:
+            pool.submit(server.serve_forever)
+            port = server.socket.getsockname()[1]
+            result = lab.identify_ghl(HOST, port)
+            self.assertIn("ProfiLux-compatible", result)
+            connect.assert_called_once_with((HOST, port), timeout=3)
+        self.assertEqual(events, ["/ghl-api/", SWITCH])
+
     def run_probe(self, *, clock='ACK <"1700000000">', firmware=b'ACK <"7.52">', busy=False):
         events = []
 

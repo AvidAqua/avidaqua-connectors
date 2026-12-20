@@ -2,13 +2,16 @@
 """Browse HTTP services and optionally compare controller addresses locally."""
 
 from collections import Counter, defaultdict
+import ipaddress
 import re
 import socket
 import struct
+import sys
 import time
 
 HTTP = (b"_http", b"_tcp", b"local")
 GROUP = ("224.0.0.251", 5353)
+PRIVATE_LANS = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 QUESTION = b"\x05_http\x04_tcp\x05local\x00" + struct.pack("!HH", 12, 1)  # PTR IN
 QUERY = struct.pack("!6H", 0, 0, 1, 0, 0, 0) + QUESTION
 
@@ -57,12 +60,14 @@ def _txt_fields(data):
 
 
 def _txt_marker(data):
+    if data is None:
+        return "none"
     for key, value in _txt_fields(data):
         if key in (b"brand", b"vendor", b"manufacturer", b"model", b"product", b"device"):
             marker = _marker(value)
             if marker != "other":
                 return marker
-    return "no brand marker" if data else "none"
+    return "empty" if data in (b"", b"\0") else "no brand marker"
 
 
 def _records(data):
@@ -107,7 +112,7 @@ def _summary(data, address, *, private=False):
     if not instances:
         raise ValueError
     if private:
-        return "\n".join(_service_details(names, services.get(instance), txt.get(instance, b""))
+        return "\n".join(_service_details(names, services.get(instance), txt.get(instance))
                          for instance, names in instances.items())
     instance = min(instances)
     # Report only fixed categories, never a name, identifier, TXT key or value.
@@ -123,7 +128,7 @@ def _summary(data, address, *, private=False):
             result.append("IPv4: not included")
     else:
         result.append("SRV: not included")
-    result.append("TXT: " + _txt_marker(txt.get(instance, b"")))
+    result.append("TXT: " + _txt_marker(txt.get(instance)))
     return "; ".join(result)
 
 
@@ -136,13 +141,36 @@ def _shape(label):
                             for p in parts[:6])
 
 
-def _browse_packets(sock):
-    """Four queries on one socket. Incoming traffic never restarts the clock."""
+def _route_ip(peer):
+    """Ask the OS for the outbound adapter. UDP connect sends no datagram."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+        route.connect((peer, GROUP[1]))
+        return socket.inet_aton(route.getsockname()[0])
+
+
+def _interfaces(known):
+    peers = [socket.inet_ntoa(ip) for ip in known]
+    if not peers and sys.platform == "win32":
+        # Select the unicast adapter via TEST-NET, not a stale multicast route.
+        peers = ["192.0.2.1"]
+    adapters = set()
+    for peer in peers:
+        try:
+            adapters.add(_route_ip(peer))
+        except OSError:
+            pass  # An isolated LAN may have no default unicast route.
+    return sorted(adapters) or [bytes(4)]
+
+
+def _browse_packets(sock, interfaces):
+    """Four rounds, one listen window. Incoming traffic never restarts the clock."""
     start = time.monotonic()
     for end in (1, 3, 7, 15):
         if time.monotonic() >= start + end:
             continue
-        sock.sendto(QUERY, GROUP)
+        for local in interfaces:
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, local)
+            sock.sendto(QUERY, GROUP)
         while (remaining := start + end - time.monotonic()) > 0:
             sock.settimeout(remaining)
             try:
@@ -165,6 +193,8 @@ def _detail(raw):
 
 
 def _txt_details(data):
+    if data is None:
+        return "none"
     fields = []
     for key, value in _txt_fields(data):
         if key in (b"brand", b"vendor", b"manufacturer", b"model", b"product", b"device",
@@ -172,7 +202,7 @@ def _txt_details(data):
             fields.append(_detail(key + b"=" + value))
         else:
             fields.append(f"{_detail(key)} ({len(value)} bytes)")
-    return ", ".join(fields) or ("empty" if data else "none")
+    return ", ".join(fields) or "empty"
 
 
 def _service_details(names, service, data):
@@ -185,12 +215,13 @@ def _service_details(names, service, data):
     return "\n".join(lines)
 
 
-def browse_http(known=(), *, direct=False):
-    """Browse every sender. Supplied IPs are only used after the listen window."""
+def browse_http(known=(), *, direct=False, identify=None):
+    """Browse every sender, then optionally check eligible HTTP services."""
     print("### Local HTTP discovery")
     replies = {}
     sightings = defaultdict(list)
     try:
+        interfaces = _interfaces(known)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -203,9 +234,10 @@ def browse_http(known=(), *, direct=False):
                 sock.bind(("", 0))
                 print("- One-shot mode: local mDNS port busy")
             else:
-                membership = socket.inet_aton(GROUP[0]) + bytes(4)
-                sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, membership)
-            for elapsed, sender, records in _browse_packets(sock):
+                for local in interfaces:
+                    membership = socket.inet_aton(GROUP[0]) + local
+                    sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, membership)
+            for elapsed, sender, records in _browse_packets(sock, interfaces):
                 instances, services, txt, hosts = records
                 # Merge repeated and split answers only within the same responder.
                 names, endpoints, fields, addresses = replies.setdefault(sender, ({}, {}, {}, {}))
@@ -222,11 +254,43 @@ def browse_http(known=(), *, direct=False):
 
     labels = {ip: f"GHL {i}" for i, ip in enumerate(known, 1)}
     _report(replies, sightings, labels)
+    if identify:
+        _identify(replies, labels, identify)
     if direct:
         print("\n### Direct mDNS (not multicast discoveries)")
         for ip, label in labels.items():
             result = check_http_service(socket.inet_ntoa(ip), time.monotonic() + 1, private=True)
             print(f"{label}:\n{result}")
+
+
+def _identify(replies, labels, identify):
+    """Decide once per sender, after even the last split TXT record has arrived."""
+    print("\n### WebSocket identification (port 80)")
+    targets = []
+    for index, sender in enumerate(labels or replies, 1):
+        if sender not in replies or not replies[sender][0]:
+            if sender in labels:
+                print(f"- {labels[sender]}: skipped (no multicast HTTP service).")
+            continue
+        names, services, txt, hosts = replies[sender]
+        address = ipaddress.IPv4Address(sender)
+        label = labels.get(sender, f"Device {index} ({_shape(min(names)[0])})")
+        if txt:
+            print(f"- {label}: skipped (HTTP TXT record present).")
+        elif not any(address in net for net in PRIVATE_LANS):
+            print(f"- {label}: skipped (not a private LAN address).")
+        elif not any(port == 80 and hosts.get(host) == {sender}
+                     for name, (host, port, _) in services.items() if name in names):
+            print(f"- {label}: skipped (need port 80 and matching IPv4).")
+        else:
+            targets.append((label, address))
+    if not targets:
+        print("- No eligible controllers. No WebSocket opened.")
+    elif len(targets) > 8:
+        print("- More than 8 candidates. Limit the check with --known. No WebSocket opened.")
+    else:
+        for label, address in targets:
+            print(f"- {label}: {identify(address)}")
 
 
 def _report(replies, sightings, labels):
@@ -235,7 +299,7 @@ def _report(replies, sightings, labels):
     rows = Counter()
     for (sender, instance), times in sightings.items():
         names, services, txt, hosts = replies[sender]
-        data = txt.get(instance, b"")
+        data = txt.get(instance)
         host_shape = port = match = "-"
         ips = set()
         if instance in services:
@@ -292,11 +356,9 @@ def check_http_service(address, deadline, *, multicast=False, private=False):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             if multicast:
                 # Choose the controller's interface, not a VPN or another adapter.
-                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
-                    route.connect(peer)
-                    local = route.getsockname()[0]
-                sock.bind((local, 0))
-                sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(local))
+                local = _route_ip(peer[0])
+                sock.bind((socket.inet_ntoa(local), 0))
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, local)
                 sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
             sock.sendto(QUERY, GROUP if multicast else peer)
             while (remaining := stop - time.monotonic()) > 0:
