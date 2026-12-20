@@ -10,6 +10,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 
 HOST = "127.0.0.1"
@@ -38,17 +39,19 @@ class LiveTests(unittest.TestCase):
             if record is not None:
                 command.extend(["--record", record])
             result = pool.submit(cli, *command)
-            with listener.accept()[0] as conn, conn.makefile("rb") as requests:
-                conn.settimeout(3)
-                for expected, first, *rest in script:
-                    self.assertEqual(requests.readline(512), expected)
-                    conn.sendall(first)
-                    for part in rest:
-                        time.sleep(0.01)
-                        conn.sendall(part)
-                if not keep_open:
-                    conn.shutdown(socket.SHUT_WR)
-                self.assertEqual(requests.read(1), b"", "unexpected extra command")
+            connections = [[step] for step in script] if "--report" in args else [script]
+            for steps in connections:
+                with listener.accept()[0] as conn, conn.makefile("rb") as requests:
+                    conn.settimeout(3)
+                    for expected, first, *rest in steps:
+                        self.assertEqual(requests.readline(512), expected)
+                        conn.sendall(first)
+                        for part in rest:
+                            time.sleep(0.01)
+                            conn.sendall(part)
+                    if not keep_open:
+                        conn.shutdown(socket.SHUT_WR)
+                    self.assertEqual(requests.read(1), b"", "unexpected extra command")
             return result.result()
 
     def test_probe_split_reply(self):
@@ -75,6 +78,108 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Connected (LF).", result.stdout)
         self.assertIn("Sensor 3: 8.2", result.stdout)
+
+    def test_report_reads_sparse_channels_and_hides_private_fields(self):
+        replies = {
+            PROBE: b"ACK <25.000>",
+            b"GET SENSOR[0] ACTVALUE[0]\n": b"ACK <25.000>\r\n",
+            b"GET SENSOR[0] ACTVALUE[1]\n": b"ACK <77.000>\n",
+            b"GET SENSOR[8] ACTVALUE\n": b'ACK <"Private label | @owner">\n',
+            b"GET SENSOR[31] ACTVALUE\n": b"ACK <8.12>\n",
+            b"GET SYSTEM FIRMWARE\n": b'ACK <"7.52">\n',
+            b"GET SYSTEM SERIALNUMBER\n": b'ACK <"PRIVATE-SERIAL">\n',
+        }
+        requests = [PROBE, b"GET SYSTEM SERIALNUMBER\n", b"GET SYSTEM SERIALNUMBER\n",
+                    b"GET SYSTEM FIRMWARE\n"]
+        requests += [f"GET SENSOR[{i}] ACTVALUE\n".encode() for i in range(1, 32)]
+        requests += [f"GET SENSOR[{i}] ACTVALUE[{j}]\n".encode()
+                     for i in (0, 31) for j in range(3)]
+        script = [(request, replies.get(request, b"NACK (-104)\n")) for request in requests]
+        report = self.exchange(["probe", "--report"], script)
+        self.assertEqual(report.returncode, 0, report.stderr)
+        self.assertEqual(report.stderr, "")
+        self.assertIn("Controller firmware: 7.52", report.stdout)
+        self.assertIn("Serial read: text (hidden); matched on reconnect", report.stdout)
+        self.assertIn("CRLF, LF, no newline", report.stdout)
+        self.assertIn("| 0 | 25.000 | 25.000 | 77.000 | NACK (-104) | ? |", report.stdout)
+        self.assertIn("| 31 | 8.12 |", report.stdout)
+        for private in (HOST, "PRIVATE-SERIAL", "Private label", "@owner", "ACK <"):
+            self.assertNotIn(private, report.stdout)
+
+    def test_report_finds_indexed_only_slot_without_serial_support(self):
+        missing = b"NACK (-104)\n"
+        script = [(PROBE, missing), (b"GET SYSTEM SERIALNUMBER\n", missing),
+                  (b"GET SYSTEM FIRMWARE\n", missing)]
+        script += [(f"GET SENSOR[{i}] ACTVALUE\n".encode(), missing) for i in range(1, 32)]
+        for i in range(32):
+            script.append((f"GET SENSOR[{i}] ACTVALUE[0]\n".encode(),
+                           b"ACK <24.8>\n" if i == 7 else missing))
+            if i == 7:
+                script.extend([(b"GET SENSOR[7] ACTVALUE[1]\n", missing),
+                               (b"GET SENSOR[7] ACTVALUE[2]\n", missing)])
+        report = self.exchange(["probe", "--report"], script)
+        self.assertEqual(report.returncode, 0, report.stderr)
+        self.assertIn("Serial read: NACK (-104)", report.stdout)
+        self.assertIn("NACK (-104) on 31 other sensor slots", report.stdout)
+        self.assertIn("| 7 | NACK (-104) | 24.8 |", report.stdout)
+
+    def test_report_does_not_confirm_a_changed_serial(self):
+        result = self.exchange(["probe", "--report"], [
+            (PROBE, b"ACK <8.3>\n"),
+            (b"GET SYSTEM SERIALNUMBER\n", b"ACK <123456>\n"),
+            (b"GET SYSTEM SERIALNUMBER\n", b"ACK <654321>\n"),
+        ])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Could not confirm the same serial on reconnect", result.stdout)
+        for value in ("123456", "654321"):
+            self.assertNotIn(value, result.stdout + result.stderr)
+
+    def test_direct_mdns_checks_only_the_controller_and_never_returns_its_name(self):
+        import lab
+        question = b"\x05_http\x04_tcp\x05local\x00\x00\x0c\x00\x01"
+        header = b"\x00\x00\x84\x00\x00\x01\x00\x01\x00\x00\x00\x00"
+        answer = b"\xc0\x0c\x00\x0c\x00\x01\x00\x00\x00\x0a\x00\x0a\x07PRIVATE\xc0\x0c"
+        with patch("lab.socket.socket") as udp:
+            sock = udp.return_value.__enter__.return_value
+            deadline = time.monotonic() + 5
+            sock.recv.return_value = header + question + answer
+            self.assertEqual(lab.check_http_service(HOST, deadline), "PTR reply observed")
+            sock.connect.assert_called_once_with((HOST, 5353))
+            sock.send.assert_called_once_with(b"\x00" * 5 + b"\x01" + b"\x00" * 6 + question)
+            sock.recv.return_value = header[:5] + b"\x00" + header[6:] + question + answer[6:]
+            self.assertEqual(lab.check_http_service(HOST, deadline), "PTR reply observed")
+            for packet in (b"PRIVATE", header + question + answer[:-1],
+                           header + question + answer.replace(b"\x0a", b"\x00", 1),
+                           header + question.replace(b"http", b"test") + answer):
+                sock.recv.return_value = packet
+                self.assertEqual(lab.check_http_service(HOST, deadline), "no matching reply")
+            sock.recv.side_effect = socket.timeout("PRIVATE")
+            self.assertEqual(lab.check_http_service(HOST, deadline), "no reply observed")
+
+    def test_report_never_echoes_unexpected_or_partial_replies(self):
+        for reply in (b'ACK <"PRIVATE', b"ACK <PRIVATE>\ntrailing", b"ACK <\x81PRIVATE>\n"):
+            result = self.exchange(["probe", "--report"], [(PROBE, reply)])
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Partial report", result.stdout)
+            self.assertNotIn("PRIVATE", result.stdout + result.stderr)
+            self.assertNotIn(HOST, result.stdout + result.stderr)
+
+    def test_report_stops_on_access_denied(self):
+        result = self.exchange(["probe", "--report"], [(PROBE, b"NACK (-105)")])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("NACK (-105)", result.stdout)
+        self.assertIn("read-only", result.stdout)
+
+    def test_report_redacts_numeric_ids_and_unrecognized_firmware(self):
+        import lab
+        self.assertEqual(lab.report_field(lambda _: "ACK <123456>", lab.GHL_SERIAL),
+                         "numeric (hidden); matched on reconnect")
+        for request, reply in ((lab.GHL_SERIAL, 'ACK <"SN-\ufffd">'),
+                               ("GET SYSTEM FIRMWARE", 'ACK <"7.52 PRIVATE">')):
+            self.assertEqual(lab.report_field(lambda _: reply, request), "unrecognized (hidden)")
+        result = cli("probe", "--report", HOST + ":10002")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn(HOST, result.stdout + result.stderr)
 
     def test_probe_surfaces_nack_codes(self):
         disabled = self.exchange(["probe"], [(PROBE, b"NACK (-105)")], keep_open=True)

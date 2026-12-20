@@ -17,15 +17,23 @@ and open a terminal in the extracted folder. On macOS, Linux, or Windows
 with Python 3.9+ and no C compiler, run this with your controller's LAN IP:
 
 ```sh
-python3 lab.py probe 192.168.1.42
+python3 lab.py probe 192.168.1.42 --report
 ```
 
-On Windows, use `py lab.py probe 192.168.1.42`. Add `--sensor 1` to check
-another channel. The probe prints the raw value and observed reply framing
-(`LF`, `CRLF`, or `no newline`).
+On Windows, use `py lab.py probe 192.168.1.42 --report`.
 
-[Share what worked or where you got stuck on issue #1](https://github.com/AvidAqua/avidaqua-connectors/issues/1).
-Please leave out IP addresses, serial numbers, and raw logs.
+Allow up to 30 seconds. The probe checks 32 sensor slots, one read at a
+time. It compares the serial number across two connections when available.
+It also asks that IP alone about its HTTP service (mDNS, UDP 5353).
+No LAN scan, files or uploads.
+
+The report includes **numeric readings**, firmware when available, reply
+framing and error codes, but no IPs, serial numbers or names. Review it and
+[paste just the report into issue #1](https://github.com/AvidAqua/avidaqua-connectors/issues/1).
+Leave out the command (it contains your IP address). Fill in any `?` fields
+you can verify in GHL Connect.
+
+For just one reading, replace `--report` with `--sensor 0` (or another index).
 
 > **Before writing a GHL driver:** GHL API 1.1 is reported to omit sensor
 > types and units on generic `SENSOR[n]` channels. Confirm what your

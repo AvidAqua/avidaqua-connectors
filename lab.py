@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shlex
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,7 @@ GHL_COMPLETE_REPLY = re.compile(
 )
 GHL_NUMERIC_REPLY = re.compile(r"ACK <[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)>")
 GHL_NACK_REPLY = re.compile(r"NACK \(-[0-9]+\)")
+GHL_SERIAL = "GET SYSTEM SERIALNUMBER"
 
 
 def compile_c(binary, *sources):
@@ -73,7 +75,7 @@ def read_reply(sock, deadline):
         sock.settimeout(min(GHL_FRAME_GRACE_SECONDS if complete else 3, remaining))
         try:
             chunk = sock.recv(1024)
-        except TimeoutError:
+        except (TimeoutError, socket.timeout):
             if complete:
                 return line, "no newline"
             if line:
@@ -94,6 +96,177 @@ def read_reply(sock, deadline):
         raise ValueError("unexpected data after reply")
     framing = "CRLF" if body.endswith(b"\r") else "LF"
     return body.removesuffix(b"\r"), framing
+
+
+def read_field(sock, request, deadline):
+    sock.sendall((request + "\n").encode("ascii"))
+    body, framing = read_reply(sock, deadline)
+    reply = decode_reply(body)
+    if "\r" in reply or "\n" in reply:
+        raise ValueError("unexpected control character in reply")
+    if len(reply.encode("utf-8")) > MAX_REPLY:
+        raise ValueError("reply too long")
+    return reply, framing
+
+
+class ReportStopped(Exception):
+    """Fixed messages only. Never include a reply or an underlying exception."""
+
+
+def report_field(read, request):
+    """Allow only field-specific data. Never copy a raw reply to the report."""
+    reply = read(request)
+    if re.fullmatch(r"NACK \(-[0-9]{3}\)", reply):
+        return reply
+    if request == GHL_SERIAL:
+        # Only compare lossless ASCII identifiers that fit the connector contract.
+        if re.fullmatch(r"ACK <[0-9]{1,39}>", reply):
+            kind = "numeric"
+        elif re.fullmatch(r'ACK <"[A-Za-z0-9._-]{1,39}">', reply):
+            kind = "text"
+        else:
+            return "unrecognized (hidden)"
+        if read(request) != reply:
+            raise ReportStopped("Could not confirm the same serial on reconnect (hidden).")
+        return f"{kind} (hidden); matched on reconnect"
+    elif request == "GET SYSTEM FIRMWARE":
+        version = re.fullmatch(r'ACK <("?)V?([0-9]{1,2}\.[0-9]{1,3})\1>', reply)
+        if version:
+            return version[2]
+    elif request.startswith("GET SENSOR[") and GHL_NUMERIC_REPLY.fullmatch(reply):
+        value = reply[5:-1]
+        if len(value) <= 12:
+            return value
+    return "unrecognized (hidden)"
+
+
+def check_http_service(address, deadline):
+    """Ask only this IP about _http._tcp.local. Silence does not rule out multicast."""
+    # Direct unicast mDNS (RFC 6762 sections 5.5 and 6.7). Never browse the LAN.
+    name = b"\x05_http\x04_tcp\x05local\x00"
+    ptr_in = struct.pack("!HH", 12, 1)
+    question = name + ptr_in
+    query = struct.pack("!6H", 0, 0, 1, 0, 0, 0) + question
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return "not checked"
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect((str(address), 5353))
+            sock.settimeout(min(1, remaining))
+            sock.send(query)
+            data = sock.recv(4096)
+    except OSError:
+        return "no reply observed"
+
+    # Recognize only the first PTR answer, never follow names or export TXT data.
+    unknown = "no matching reply"
+    if len(data) < 12:
+        return unknown
+    ident, flags, questions, answers, _, _ = struct.unpack_from("!6H", data)
+    if ident or flags not in (0x8000, 0x8400) or not answers or questions > 1:
+        return unknown
+    body = data[12:].lower()
+    pointer = b"\xc0\x0c"  # Compressed name pointing to byte 12.
+    if questions:
+        if not body.startswith(question):
+            return unknown
+        body = body[len(question):]
+        if body.startswith(pointer):
+            body = name + body[2:]
+    if not body.startswith(question) or len(body) < len(question) + 6:
+        return unknown
+    ttl, size = struct.unpack_from("!IH", body, len(question))
+    target = body[len(question) + 6:][:size]
+    if (ttl and len(target) == size and target and 0 < target[0] <= 63
+            and target[1 + target[0]:] in (name, pointer)):
+        return "PTR reply observed"
+    return unknown
+
+
+def probe_report(address, port):
+    """One controller, one GET at a time. No captures, traces or uploads."""
+    deadline = time.monotonic() + 30
+    frames = set()
+    slots = {}
+    system = {}
+    stopped = None
+
+    def read(request):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        # Isolate responses: some controllers omit the line ending or close
+        # after one GET. A delayed reply must never be assigned to another field.
+        with socket.create_connection((str(address), port), timeout=min(3, remaining)) as sock:
+            reply, framing = read_field(sock, request, deadline)
+        frames.add(framing)
+        if reply == "NACK (-105)":
+            raise ReportStopped("NACK (-105). Check read-only API access.")
+        return reply
+
+    def sensor(index, suffix=""):
+        value = report_field(read, f"GET SENSOR[{index}] ACTVALUE{suffix}")
+        slots.setdefault(index, []).append(value)
+
+    def has_value(fields):
+        return any(not field.startswith(("NACK", "unrecognized")) for field in fields)
+
+    try:
+        sensor(0)
+        if not address.is_loopback:
+            system["Direct mDNS (`_http._tcp`)"] = check_http_service(address, deadline)
+        system["Serial read"] = report_field(read, GHL_SERIAL)
+        system["Controller firmware"] = report_field(read, "GET SYSTEM FIRMWARE")
+        for index in range(1, 32):
+            sensor(index)
+        # GHL documents both spellings. If no short read worked, try the
+        # indexed form even on slots that rejected the short form.
+        indexed_only = not any(map(has_value, slots.values()))
+        for index, fields in slots.items():
+            if indexed_only or has_value(fields):
+                sensor(index, "[0]")
+            if has_value(fields):
+                sensor(index, "[1]")
+                sensor(index, "[2]")
+    except ReportStopped as exc:
+        stopped = str(exc)
+    except (TimeoutError, socket.timeout):
+        stopped = "Timed out waiting for a reply."
+    except OSError:
+        stopped = "Connection failed. Check the local network and read-only API access."
+    except ValueError:
+        stopped = "Incomplete or invalid reply (hidden)."
+
+    print("### ProfiLux read-only report")
+    if stopped:
+        print(f"- Partial report: {stopped}")
+    for label, result in system.items():
+        print(f"- {label}: {result}")
+    if frames:
+        print(f"- Reply framing: {', '.join(sorted(frames))}")
+    print("- Model / network firmware (optional): ?")
+    readings = {}
+    other = {}
+    for index, fields in slots.items():
+        if has_value(fields):
+            readings[index] = fields
+        else:
+            status = " / ".join(dict.fromkeys(fields))
+            other.setdefault(status, []).append(index)
+    for status, indices in other.items():
+        if len(other) == 1:
+            print(f"- {status} on {len(indices)} other sensor slots")
+        else:
+            print(f"- {status} on sensor slots: {', '.join(map(str, indices))}")
+    if readings:
+        print("\n| Sensor | ACTVALUE | [0] | [1] | [2] | GHL Connect type / unit |")
+        print("|---|---|---|---|---|---|")
+        for index, values in readings.items():
+            cells = values + ["-"] * (4 - len(values))
+            print(f"| {index} | {' | '.join(cells)} | ? |")
+    if stopped:
+        raise SystemExit(1)
 
 
 def poll(binary, exchange, *, verbose=False):
@@ -206,24 +379,23 @@ def live(args, folder):
         raise ValueError("sensor index must be non-negative")
     if args.command == "live" and args.record and args.record.resolve().is_relative_to(ROOT):
         raise ValueError("record outside this repository; raw captures contain private data")
-    address = ipaddress.IPv4Address(args.host)
+    try:
+        address = ipaddress.IPv4Address(args.host)
+    except ipaddress.AddressValueError:
+        raise ValueError("use a local IPv4 address without a port") from None
     if not (address.is_loopback or address.is_link_local or any(
             address in ipaddress.ip_network(net)
             for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))):
         raise ValueError("use a local IPv4 address")
+    if args.command == "probe" and args.report:
+        return probe_report(address, args.port)
     binary = build(folder, args.connector) if args.command == "live" else None
     history = []
     with socket.create_connection((str(address), args.port), timeout=3) as sock:
         deadline = time.monotonic() + 30
 
         def exchange(request):
-            sock.sendall((request + "\n").encode("ascii"))
-            body, framing = read_reply(sock, deadline)
-            reply = decode_reply(body)
-            if "\r" in reply or "\n" in reply:
-                raise ValueError("unexpected control character in reply")
-            if len(reply.encode("utf-8")) > MAX_REPLY:
-                raise ValueError("reply too long")
+            reply, framing = read_field(sock, request, deadline)
             history.append([request, reply])
             return reply, framing
 
@@ -270,7 +442,10 @@ def main():
     replay_cmd.add_argument("case", type=Path)
     replay_cmd.add_argument("-v", "--verbose", action="store_true", help="print each GET request and reply to stderr")
     probe = commands.add_parser("probe", help="check a ProfiLux sensor read without a driver")
-    probe.add_argument("--sensor", type=int, default=0, help="known sensor index (default: 0)")
+    mode = probe.add_mutually_exclusive_group()
+    mode.add_argument("--sensor", type=int, default=0, help="known sensor index (default: 0)")
+    mode.add_argument("--report", action="store_true",
+                      help="read up to 32 slots and print a GitHub report including numeric values")
     run = commands.add_parser("live", help="poll one local controller once")
     run.add_argument("connector")
     run.add_argument("--record", type=Path, help="write a private transcript (includes IDs)")
