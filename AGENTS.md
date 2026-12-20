@@ -3,14 +3,15 @@
 If asked to help with discovery, collect evidence first. No driver or PR yet.
 
 1. Use the latest `main` from AvidAqua/avidaqua-connectors. Ask the owner
-   for the controller's local IPv4 address and permission to run read-only
-   checks and one multicast question on their LAN. Never guess the address.
-2. With multicast permission, run `py lab.py probe <IP> --discover` on
-   Windows (`python3` on macOS/Linux). This is mDNS only. Keep the multicast
-   and direct results separate. Never scan other addresses.
+   for permission to browse HTTP services on their LAN by mDNS.
+2. Run `py lab.py discover` on Windows (`python3 lab.py discover` on
+   macOS/Linux). No IP, API, install or controller connection needed.
+   Keep the entire sanitized table, including unrecognized patterns. Do
+   not assume any service is a controller or connect to discovered hosts.
 3. For the optional coexistence test, confirm that other API clients are
-   idle. With permission, use the README's isolated environment and run
-   `--coexist` once. The probe supplies both clients. Do not stop services,
+   idle. Only for this separate test, ask the owner for a known controller
+   IP. With permission, use the README's isolated environment and run
+   `lab.py probe <IP> --coexist` once. Do not stop services,
    change settings, retry failures or use an away address.
 4. No sensor report is needed for these tests. If requested separately,
    `--report` uses one TCP session. Only fill in types and units that the

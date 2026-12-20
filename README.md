@@ -9,12 +9,26 @@ Keep your controller responsible for life support.
 
 ## Have a GHL ProfiLux?
 
-Enable **read-only** [GHL API access](https://www.aquariumcomputer.com/software/ghl-api/)
+[Download the ZIP](https://github.com/AvidAqua/avidaqua-connectors/archive/refs/heads/main.zip)
+and extract the whole folder. Open a terminal there. Use Python 3.9+,
+no compiler needed. On Windows, use `py` instead of `python3`.
+
+**Discovery needs no IP address or API access.** With permission to browse
+the controller's LAN, run:
+
+```sh
+python3 lab.py discover
+```
+
+This asks for `_http._tcp.local` over mDNS and listens for four seconds.
+The report groups matching patterns, including unknown services. It hides
+names and addresses. `text` stands for letters and `#` for digits. Counts
+are services, not confirmed controllers. Silence is inconclusive.
+
+**For sensor readings**, enable [read-only GHL API access](https://www.aquariumcomputer.com/software/ghl-api/)
 (ProfiLux 4 firmware **7.52+** for serial number reads, ESP WiFi firmware
 **7141+**; earlier 7.31+ firmware still works for this probe).
-[Download the ZIP](https://github.com/AvidAqua/avidaqua-connectors/archive/refs/heads/main.zip)
-and extract the whole folder. Open a terminal there. On macOS, Linux, or Windows
-with Python 3.9+ and no C compiler, run this with your controller's LAN IP:
+Replace the example IP with your controller's LAN address:
 
 ```sh
 python3 lab.py probe 192.168.1.42 --report
@@ -25,11 +39,6 @@ On Windows, use `py lab.py probe 192.168.1.42 --report`.
 Allow about 30 seconds. The probe asks that IP about its HTTP service
 (mDNS), then checks 32 sensor slots in **one TCP session**. Run it when
 other API clients are idle. If it stops, don't retry in a loop.
-
-**Discovery only:** use `--discover` instead of `--report` on a network
-you have permission to test. No API access needed. It asks for `_http._tcp`
-by multicast and directly, ignoring other devices' replies. No reply is
-inconclusive. You can also add `--discover` to either API test.
 
 The report includes **readings and setpoints**, firmware when available,
 reply framing and error codes. The Name column says only `set` or `empty`

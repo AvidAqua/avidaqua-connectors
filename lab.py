@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 
-from lab_mdns import check_http_service
+from lab_mdns import browse_http, check_http_service
 
 ROOT = Path(__file__).resolve().parent
 DRIVERS = ROOT / "connectors"
@@ -505,6 +505,7 @@ def live(args, folder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("discover", help="browse local HTTP services by mDNS, no IP or API needed")
     commands.add_parser("test", help="build and replay every connector")
     replay_cmd = commands.add_parser("replay", help="check one offline transcript")
     replay_cmd.add_argument("connector")
@@ -527,6 +528,8 @@ def main():
         cmd.add_argument("host", help="controller LAN IPv4 address")
         cmd.add_argument("--port", default=10002, type=int)
     args = parser.parse_args()
+    if args.command == "discover":
+        return browse_http()
     if args.command == "probe" and args.discover and args.sensor is not None:
         parser.error("use --discover alone or with --report or --coexist")
     with tempfile.TemporaryDirectory() as temp:

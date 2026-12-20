@@ -3,10 +3,14 @@
 
 import socket
 import struct
+import sys
 import time
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from unittest.mock import patch
 
+import lab
 from lab_mdns import check_http_service
 
 PEER = ("192.0.2.1", 5353)
@@ -32,6 +36,55 @@ def response():
 
 
 class DiscoveryTests(unittest.TestCase):
+    def browse(self, *responses, busy=False):
+        with patch.object(sys, "argv", ["lab.py", "discover"]), \
+                patch("lab_mdns.socket.socket") as udp, \
+                patch("lab.socket.create_connection") as tcp, redirect_stdout(StringIO()) as report:
+            sock = udp.return_value.__enter__.return_value
+            if busy:
+                sock.bind.side_effect = [OSError("PRIVATE"), None]
+            sock.recvfrom.side_effect = [*responses, socket.timeout("PRIVATE")]
+            lab.main()
+            tcp.assert_not_called()
+            udp.assert_called_once_with(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.connect.assert_not_called()
+            sock.sendto.assert_called_once_with(QUERY, ("224.0.0.251", 5353))
+            if not busy:
+                sock.setsockopt.assert_any_call(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                                                socket.inet_aton("224.0.0.251") + bytes(4))
+        return report.getvalue()
+
+    def test_no_ip_discovery_groups_two_controllers_and_keeps_unknown_services(self):
+        # One sender advertises two services; its retransmission must not double the count.
+        packet = response()
+        mixed = packet[:7] + b"\x02" + packet[8:]
+        end = len(QUERY) + 12 + len(b"\x0bGHL-PRIVATE" + PTR)
+        mixed = mixed[:end] + record(PTR, 12, b"\x09ALICE-123" + PTR) + mixed[end:]
+        other = packet.replace(b"PRIVATE", b"ANOTHER").replace(b"HOME", b"WORK")
+        other = other[:-1] + b"\x02"
+        report = self.browse((QUERY, PEER), (mixed, PEER), (mixed, PEER),
+                             (other, ("192.0.2.2", 5353)), (packet, ("192.0.2.3", 9999)))
+        self.assertIn("HTTP services observed: 3", report)
+        self.assertIn("| 2 | GHL-text | ProfiLux-text | 80 | GHL | yes |", report)
+        self.assertIn("| 1 | text-# | - | - | none | - |", report)
+        for private in ("192.0.", "alice", "123", "private", "home", "another", "work", "secret"):
+            self.assertNotIn(private, report.lower())
+
+    def test_no_ip_browse_falls_back_when_port_is_busy_and_never_assumes_absence(self):
+        report = self.browse((b"PRIVATE", PEER), busy=True)
+        self.assertIn("One-shot", report)
+        self.assertIn("inconclusive", report)
+        self.assertNotIn("PRIVATE", report)
+
+    def test_split_records_only_complete_the_matching_senders_service(self):
+        header = struct.pack("!6H", 0, 0x8400, 0, 1, 0, 0)
+        instance = b"\x07PRIVATE" + QUESTION[:-4]
+        ptr = header + record(QUESTION[:-4], 12, instance)
+        srv = header + record(instance, 33, struct.pack("!3H", 0, 0, 80) + b"\x06GHL123\x05local\x00")
+        report = self.browse((ptr, PEER), (ptr, ("192.0.2.3", 5353)), (srv, PEER))
+        self.assertIn("| 1 | text | GHL# | 80 | none | - |", report)
+        self.assertIn("| 1 | text | - | - | none | - |", report)
+
     def ask(self, *responses, multicast=False):
         with patch("lab_mdns.socket.socket") as udp:
             sock = udp.return_value.__enter__.return_value
