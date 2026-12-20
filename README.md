@@ -38,28 +38,32 @@ Add `--direct` for a separate direct mDNS check of each listed controller.
 <details>
 <summary>Identify possible ProfiLux controllers without using the TCP API</summary>
 
-With permission, use `--identify` instead of `--direct`. On Windows with
-Python 3.11+, replace the example addresses with your controllers' local IPs:
+No controller address is needed. Get permission to check local HTTP devices,
+which may include non-GHL products. On Windows with Python 3.11+:
 
 ```powershell
 py -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --only-binary=:all: websockets==17.4
-.\.venv\Scripts\python.exe lab.py discover --known 192.168.1.42 192.168.1.43 --identify
+.\.venv\Scripts\python.exe lab.py discover --identify
 ```
 
 On macOS or Linux use `python3` instead of `py` and `.venv/bin/python`
 instead of `.venv\Scripts\python.exe`.
 
-With `--known`, only listed devices are eligible. Without it, `discover --identify`
-checks all eligible devices on your LAN (up to eight). It waits for the full
-15 seconds, then skips devices with an HTTP TXT record, even an empty one.
-It requires port 80 and a private IPv4 address that matches the sender.
-Names do not matter. This filter can miss controllers.
+After 15 seconds the probe skips devices with an HTTP TXT record, even an
+empty one. It requires port 80 and a private IPv4 address that matches the
+sender. Names do not matter. This filter can miss controllers. With more
+than eight candidates the probe stops before opening any WebSockets.
 
 The probe opens one WebSocket per candidate. Only after a GHL greeting and
 a single client count does it read switch channel 0 once. A match indicates
 ProfiLux compatibility, not an exact model. No writes, retries or connections
 to the TCP API on port 10002.
+
+For a local cross-check, add `--show-addresses > ghl-discovery.txt`. The
+report goes to the file. Only after all checks finish does the terminal
+show which address went with each checked device. Keep that list local.
+Use `--known` instead only to limit a separate test to specific addresses.
 
 </details>
 

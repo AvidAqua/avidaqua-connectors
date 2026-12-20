@@ -2,19 +2,18 @@
 
 If asked to help with discovery, collect evidence first. No driver or PR yet.
 
-1. Use a fresh copy of `main`, not a locally patched probe. Confirm permission
-   to install the optional WebSocket package and check the two controllers.
-   Reuse the home LAN addresses from the owner's last test, in the same order.
-   If unavailable, ask the owner before proceeding. Never use remote addresses.
-2. Follow the README's WebSocket setup. On Windows run once:
-   `.\.venv\Scripts\python.exe lab.py discover --known <IP1> <IP2> --identify`.
-   Replace the placeholders locally. Keep `--known` to limit the WebSocket
-   check to those two devices. For mDNS only, omit `--identify`.
-3. Give the owner the complete output starting at `### Local HTTP discovery`
-   for private review. Include skipped and inconclusive results. Names and
-   missing TXT records do not prove device type.
-4. Do not change settings, stop apps, retry, run `probe` or use `--coexist`.
-   Leave the TCP API alone. Do not publish private output.
+1. Test blind discovery on the owner's home LAN. Use a fresh copy of `main`.
+   Confirm permission to install the WebSocket package and check eligible
+   HTTP services, which may include devices other than the controllers.
+2. Follow the README's WebSocket setup. Do not supply addresses, names or
+   adapter overrides. On Windows run once in the fresh folder:
+   `.\.venv\Scripts\python.exe lab.py discover --identify --show-addresses > ghl-discovery.txt`
+3. Only **after** the run, compare the compatible device numbers with the
+   local address list in the terminal and the owner's previous inventory.
+   Give the owner the report file and note matches, misses and extra matches.
+   If you cannot verify the addresses, say so. Keep the terminal list local.
+4. Leave apps and settings alone. Do not retry, patch the probe, switch to
+   `--known` or `--direct`, or run the TCP or coexistence tests.
 
 # Connector work
 

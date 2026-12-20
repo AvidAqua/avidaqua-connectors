@@ -8,10 +8,10 @@ import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
-from unittest.mock import call, patch
+from unittest.mock import MagicMock, call, patch
 
 import lab
-from lab_mdns import _interfaces, check_http_service
+from lab_mdns import _interfaces, _records, check_http_service
 
 PEER = ("192.0.2.1", 5353)
 QUESTION = b"\x05_http\x04_tcp\x05local\x00\x00\x0c\x00\x01"
@@ -103,6 +103,51 @@ class DiscoveryTests(unittest.TestCase):
         peers = [socket.inet_aton(f"192.168.4.{i}") for i in range(1, 5)]
         with patch("lab_mdns._route_ip", side_effect=[OSError, wifi, lan, wifi]):
             self.assertEqual(_interfaces(peers), [lan, wifi])
+
+    @patch("lab_mdns.sys.platform", "win32")
+    def test_blind_identification_checks_two_renamed_units_before_revealing_addresses(self):
+        a, b, other, txt = [f"192.168.4.{i}" for i in range(21, 25)]
+        packets = []
+        for ip in (a, other, txt, b, a):
+            packet = response(ip) if ip == txt else response(ip, txt=None)
+            if ip in (a, b):
+                packet = packet.replace(b"GHL-PRIVATE", b"KitchenTank").replace(
+                    b"ProfiLux-HOME", b"MyHomeDisplay")
+            packets.append((0.1, socket.inet_aton(ip), _records(packet)))
+
+        def open_ws(address, port):
+            self.assertEqual(local.getvalue(), "")
+            self.assertEqual(port, 80)
+            ws = MagicMock()
+            ws.__enter__.return_value.recv.side_effect = (
+                ["unrelated"] if str(address) == other else
+                ["greetings client #2", "server->count() #1", TimeoutError, "ACK <0>", TimeoutError])
+            return ws
+
+        for show in (False, True):
+            argv = ["lab.py", "discover", "--identify"]
+            if show:
+                argv.append("--show-addresses")
+            with patch.object(sys, "argv", argv), patch("lab_mdns.socket.socket"), \
+                    patch("lab_mdns._route_ip", return_value=socket.inet_aton(WIFI)) as route, \
+                    patch("lab_mdns._browse_packets", return_value=packets), \
+                    patch("lab.ghl_websocket", side_effect=open_ws) as ws, \
+                    redirect_stdout(StringIO()) as report, redirect_stderr(StringIO()) as local:
+                lab.main()
+            route.assert_called_once_with("192.0.2.1")
+            self.assertEqual([str(c.args[0]) for c in ws.call_args_list], [a, other, b])
+            self.assertEqual(report.getvalue().count("ProfiLux-compatible"), 2)
+            self.assertIn("Device 2 (GHL-text): inconclusive", report.getvalue())
+            for ip in (a, b, other, txt):
+                self.assertNotIn(ip, report.getvalue())
+            if show:
+                self.assertEqual(report.getvalue(), blind)
+                self.assertIn(f"Device 1 (text): {a}", local.getvalue())
+                self.assertIn(f"Device 4 (text): {b}", local.getvalue())
+                self.assertNotIn(txt, local.getvalue())
+            else:
+                blind = report.getvalue()
+                self.assertEqual(local.getvalue(), "")
 
     def test_identify_checks_both_names_once_after_browse_in_known_order(self):
         a, b, other = "192.168.4.42", "192.168.4.43", "192.168.4.44"

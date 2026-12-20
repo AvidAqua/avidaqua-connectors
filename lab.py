@@ -558,6 +558,8 @@ def main():
                        help="also ask each --known controller once by direct mDNS after browsing")
     check.add_argument("--identify", action="store_true",
                        help="check no-TXT candidates by WebSocket (only listed IPs with --known)")
+    discover.add_argument("--show-addresses", action="store_true",
+                          help="after blind identification, list checked IPs separately on stderr")
     commands.add_parser("test", help="build and replay every connector")
     replay_cmd = commands.add_parser("replay", help="check one offline transcript")
     replay_cmd.add_argument("connector")
@@ -586,7 +588,15 @@ def main():
             parser.error("give each known controller address only once")
         if args.direct and not known:
             parser.error("--direct requires --known")
-        return browse_http(known, direct=args.direct, identify=identify_ghl if args.identify else None)
+        if args.show_addresses and (not args.identify or known):
+            parser.error("--show-addresses requires --identify without --known")
+        checked = browse_http(known, direct=args.direct, identify=identify_ghl if args.identify else None)
+        if args.show_addresses and checked:
+            sys.stdout.flush()
+            print("Local check only (not part of the report):", file=sys.stderr)
+            for label, address in checked:
+                print(f"{label}: {address}", file=sys.stderr)
+        return
     if args.command == "probe" and args.discover and args.sensor is not None:
         parser.error("use --discover alone or with --report or --coexist")
     with tempfile.TemporaryDirectory() as temp:

@@ -255,7 +255,7 @@ def browse_http(known=(), *, direct=False, identify=None):
     labels = {ip: f"GHL {i}" for i, ip in enumerate(known, 1)}
     _report(replies, sightings, labels)
     if identify:
-        _identify(replies, labels, identify)
+        return _identify(replies, labels, identify)
     if direct:
         print("\n### Direct mDNS (not multicast discoveries)")
         for ip, label in labels.items():
@@ -291,6 +291,8 @@ def _identify(replies, labels, identify):
     else:
         for label, address in targets:
             print(f"- {label}: {identify(address)}")
+        return targets
+    return []
 
 
 def _report(replies, sightings, labels):
