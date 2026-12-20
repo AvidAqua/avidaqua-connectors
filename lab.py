@@ -10,11 +10,12 @@ from pathlib import Path
 import re
 import shlex
 import socket
-import struct
 import subprocess
 import sys
 import tempfile
 import time
+
+from lab_mdns import check_http_service
 
 ROOT = Path(__file__).resolve().parent
 DRIVERS = ROOT / "connectors"
@@ -133,6 +134,11 @@ def report_field(read, request):
         version = re.fullmatch(r'ACK <("?)V?([0-9]{1,2}\.[0-9]{1,3})\1>', reply)
         if version:
             return version[2]
+    elif request.endswith(" DESCRIPTION"):
+        if reply == 'ACK <"">':
+            return "empty"
+        if re.fullmatch(r'ACK <"[^"]+">', reply):
+            return "set"
     elif request.startswith("GET SENSOR[") and GHL_NUMERIC_REPLY.fullmatch(reply):
         value = reply[5:-1]
         if len(value) <= 12:
@@ -140,51 +146,7 @@ def report_field(read, request):
     return "unrecognized (hidden)"
 
 
-def check_http_service(address, deadline):
-    """Ask only this IP about _http._tcp.local. Silence does not rule out multicast."""
-    # Direct unicast mDNS (RFC 6762 sections 5.5 and 6.7). Never browse the LAN.
-    name = b"\x05_http\x04_tcp\x05local\x00"
-    ptr_in = struct.pack("!HH", 12, 1)
-    question = name + ptr_in
-    query = struct.pack("!6H", 0, 0, 1, 0, 0, 0) + question
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        return "not checked"
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.connect((str(address), 5353))
-            sock.settimeout(min(1, remaining))
-            sock.send(query)
-            data = sock.recv(4096)
-    except OSError:
-        return "no reply observed"
-
-    # Recognize only the first PTR answer, never follow names or export TXT data.
-    unknown = "no matching reply"
-    if len(data) < 12:
-        return unknown
-    ident, flags, questions, answers, _, _ = struct.unpack_from("!6H", data)
-    if ident or flags not in (0x8000, 0x8400) or not answers or questions > 1:
-        return unknown
-    body = data[12:].lower()
-    pointer = b"\xc0\x0c"  # Compressed name pointing to byte 12.
-    if questions:
-        if not body.startswith(question):
-            return unknown
-        body = body[len(question):]
-        if body.startswith(pointer):
-            body = name + body[2:]
-    if not body.startswith(question) or len(body) < len(question) + 6:
-        return unknown
-    ttl, size = struct.unpack_from("!IH", body, len(question))
-    target = body[len(question) + 6:][:size]
-    if (ttl and len(target) == size and target and 0 < target[0] <= 63
-            and target[1 + target[0]:] in (name, pointer)):
-        return "PTR reply observed"
-    return unknown
-
-
-def probe_report(address, port):
+def probe_report(address, port, *, discover=False):
     """One controller, one GET at a time. No captures, traces or uploads."""
     deadline = time.monotonic() + 30
     frames = set()
@@ -205,18 +167,22 @@ def probe_report(address, port):
             raise ReportStopped("NACK (-105). Check read-only API access.")
         return reply
 
-    def sensor(index, suffix=""):
-        value = report_field(read, f"GET SENSOR[{index}] ACTVALUE{suffix}")
+    def sensor(index, field="ACTVALUE"):
+        value = report_field(read, f"GET SENSOR[{index}] {field}")
         slots.setdefault(index, []).append(value)
 
     def has_value(fields):
-        return any(not field.startswith(("NACK", "unrecognized")) for field in fields)
+        # A name or setpoint alone is not a measurement.
+        return any(not field.startswith(("NACK", "unrecognized")) for field in fields[:4])
 
     try:
         sensor(0)
-        if not address.is_loopback:
-            system["Direct mDNS (`_http._tcp`)"] = check_http_service(address, deadline)
         system["Serial read"] = report_field(read, GHL_SERIAL)
+        if not address.is_loopback:
+            if discover:
+                system["Multicast question (`_http._tcp`)"] = check_http_service(
+                    address, deadline, multicast=True)
+            system["Direct mDNS (`_http._tcp`)"] = check_http_service(address, deadline)
         system["Controller firmware"] = report_field(read, "GET SYSTEM FIRMWARE")
         for index in range(1, 32):
             sensor(index)
@@ -225,10 +191,15 @@ def probe_report(address, port):
         indexed_only = not any(map(has_value, slots.values()))
         for index, fields in slots.items():
             if indexed_only or has_value(fields):
-                sensor(index, "[0]")
+                sensor(index, "ACTVALUE[0]")
             if has_value(fields):
-                sensor(index, "[1]")
-                sensor(index, "[2]")
+                sensor(index, "ACTVALUE[1]")
+                sensor(index, "ACTVALUE[2]")
+        # Optional metadata must not crowd out the live readings on slower units.
+        for index, fields in slots.items():
+            if has_value(fields):
+                sensor(index, "DESVALUE")
+                sensor(index, "DESCRIPTION")
     except ReportStopped as exc:
         stopped = str(exc)
     except (TimeoutError, socket.timeout):
@@ -260,10 +231,10 @@ def probe_report(address, port):
         else:
             print(f"- {status} on sensor slots: {', '.join(map(str, indices))}")
     if readings:
-        print("\n| Sensor | ACTVALUE | [0] | [1] | [2] | GHL Connect type / unit |")
-        print("|---|---|---|---|---|---|")
+        print("\n| Sensor | ACTVALUE | [0] | [1] | [2] | Setpoint | Name | GHL Connect type / unit |")
+        print("|---|---|---|---|---|---|---|---|")
         for index, values in readings.items():
-            cells = values + ["-"] * (4 - len(values))
+            cells = values + ["-"] * (6 - len(values))
             print(f"| {index} | {' | '.join(cells)} | ? |")
     if stopped:
         raise SystemExit(1)
@@ -388,7 +359,7 @@ def live(args, folder):
             for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))):
         raise ValueError("use a local IPv4 address")
     if args.command == "probe" and args.report:
-        return probe_report(address, args.port)
+        return probe_report(address, args.port, discover=args.discover)
     binary = build(folder, args.connector) if args.command == "live" else None
     history = []
     with socket.create_connection((str(address), args.port), timeout=3) as sock:
@@ -446,6 +417,8 @@ def main():
     mode.add_argument("--sensor", type=int, default=0, help="known sensor index (default: 0)")
     mode.add_argument("--report", action="store_true",
                       help="read up to 32 slots and print a GitHub report including numeric values")
+    probe.add_argument("--discover", action="store_true",
+                       help="with --report, send one multicast HTTP service question on your LAN")
     run = commands.add_parser("live", help="poll one local controller once")
     run.add_argument("connector")
     run.add_argument("--record", type=Path, help="write a private transcript (includes IDs)")
@@ -454,6 +427,8 @@ def main():
         cmd.add_argument("host", help="controller LAN IPv4 address")
         cmd.add_argument("--port", default=10002, type=int)
     args = parser.parse_args()
+    if args.command == "probe" and args.discover and not args.report:
+        parser.error("--discover requires --report")
     with tempfile.TemporaryDirectory() as temp:
         folder = Path(temp)
         if args.command == "test":

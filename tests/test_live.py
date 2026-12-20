@@ -84,8 +84,13 @@ class LiveTests(unittest.TestCase):
             PROBE: b"ACK <25.000>",
             b"GET SENSOR[0] ACTVALUE[0]\n": b"ACK <25.000>\r\n",
             b"GET SENSOR[0] ACTVALUE[1]\n": b"ACK <77.000>\n",
+            b"GET SENSOR[0] DESVALUE\n": b"ACK <24.500>",
+            b"GET SENSOR[0] DESCRIPTION\n": b'ACK <"Private name | @owner">',
+            b"GET SENSOR[3] ACTVALUE\n": b"ACK <0.000>",
+            b"GET SENSOR[3] DESVALUE\n": b"ACK <52.000>",
             b"GET SENSOR[8] ACTVALUE\n": b'ACK <"Private label | @owner">\n',
             b"GET SENSOR[31] ACTVALUE\n": b"ACK <8.12>\n",
+            b"GET SENSOR[31] DESCRIPTION\n": b'ACK <"">\n',
             b"GET SYSTEM FIRMWARE\n": b'ACK <"7.52">\n',
             b"GET SYSTEM SERIALNUMBER\n": b'ACK <"PRIVATE-SERIAL">\n',
         }
@@ -93,7 +98,9 @@ class LiveTests(unittest.TestCase):
                     b"GET SYSTEM FIRMWARE\n"]
         requests += [f"GET SENSOR[{i}] ACTVALUE\n".encode() for i in range(1, 32)]
         requests += [f"GET SENSOR[{i}] ACTVALUE[{j}]\n".encode()
-                     for i in (0, 31) for j in range(3)]
+                     for i in (0, 3, 31) for j in range(3)]
+        requests += [f"GET SENSOR[{i}] {field}\n".encode()
+                     for i in (0, 3, 31) for field in ("DESVALUE", "DESCRIPTION")]
         script = [(request, replies.get(request, b"NACK (-104)\n")) for request in requests]
         report = self.exchange(["probe", "--report"], script)
         self.assertEqual(report.returncode, 0, report.stderr)
@@ -101,9 +108,13 @@ class LiveTests(unittest.TestCase):
         self.assertIn("Controller firmware: 7.52", report.stdout)
         self.assertIn("Serial read: text (hidden); matched on reconnect", report.stdout)
         self.assertIn("CRLF, LF, no newline", report.stdout)
-        self.assertIn("| 0 | 25.000 | 25.000 | 77.000 | NACK (-104) | ? |", report.stdout)
+        self.assertIn("| 0 | 25.000 | 25.000 | 77.000 | NACK (-104) | 24.500 | set | ? |",
+                      report.stdout)
+        self.assertIn("| 3 | 0.000 | NACK (-104) | NACK (-104) | NACK (-104) | 52.000 | NACK (-104) | ? |",
+                      report.stdout)
         self.assertIn("| 31 | 8.12 |", report.stdout)
-        for private in (HOST, "PRIVATE-SERIAL", "Private label", "@owner", "ACK <"):
+        self.assertIn("NACK (-104) | empty | ? |", report.stdout)
+        for private in (HOST, "PRIVATE-SERIAL", "Private label", "Private name", "@owner", "ACK <"):
             self.assertNotIn(private, report.stdout)
 
     def test_report_finds_indexed_only_slot_without_serial_support(self):
@@ -117,8 +128,11 @@ class LiveTests(unittest.TestCase):
             if i == 7:
                 script.extend([(b"GET SENSOR[7] ACTVALUE[1]\n", missing),
                                (b"GET SENSOR[7] ACTVALUE[2]\n", missing)])
-        report = self.exchange(["probe", "--report"], script)
+        script.extend([(b"GET SENSOR[7] DESVALUE\n", missing),
+                       (b"GET SENSOR[7] DESCRIPTION\n", missing)])
+        report = self.exchange(["probe", "--report", "--discover"], script)
         self.assertEqual(report.returncode, 0, report.stderr)
+        self.assertNotIn("Multicast", report.stdout)  # Loopback never browses the network.
         self.assertIn("Serial read: NACK (-104)", report.stdout)
         self.assertIn("NACK (-104) on 31 other sensor slots", report.stdout)
         self.assertIn("| 7 | NACK (-104) | 24.8 |", report.stdout)
@@ -134,27 +148,29 @@ class LiveTests(unittest.TestCase):
         for value in ("123456", "654321"):
             self.assertNotIn(value, result.stdout + result.stderr)
 
-    def test_direct_mdns_checks_only_the_controller_and_never_returns_its_name(self):
+    def test_discovery_requires_report_and_never_contacts_a_denied_target_again(self):
+        result = cli("probe", HOST, "--discover")
+        self.assertIn("--discover requires --report", result.stderr)
+        result = self.exchange(["probe", "--report", "--discover"], [(PROBE, b"NACK (-105)")])
+        self.assertIn("NACK (-105)", result.stdout)
+        self.assertNotIn("Multicast", result.stdout)
+
+    def test_report_only_browses_on_explicit_request(self):
         import lab
-        question = b"\x05_http\x04_tcp\x05local\x00\x00\x0c\x00\x01"
-        header = b"\x00\x00\x84\x00\x00\x01\x00\x01\x00\x00\x00\x00"
-        answer = b"\xc0\x0c\x00\x0c\x00\x01\x00\x00\x00\x0a\x00\x0a\x07PRIVATE\xc0\x0c"
-        with patch("lab.socket.socket") as udp:
-            sock = udp.return_value.__enter__.return_value
-            deadline = time.monotonic() + 5
-            sock.recv.return_value = header + question + answer
-            self.assertEqual(lab.check_http_service(HOST, deadline), "PTR reply observed")
-            sock.connect.assert_called_once_with((HOST, 5353))
-            sock.send.assert_called_once_with(b"\x00" * 5 + b"\x01" + b"\x00" * 6 + question)
-            sock.recv.return_value = header[:5] + b"\x00" + header[6:] + question + answer[6:]
-            self.assertEqual(lab.check_http_service(HOST, deadline), "PTR reply observed")
-            for packet in (b"PRIVATE", header + question + answer[:-1],
-                           header + question + answer.replace(b"\x0a", b"\x00", 1),
-                           header + question.replace(b"http", b"test") + answer):
-                sock.recv.return_value = packet
-                self.assertEqual(lab.check_http_service(HOST, deadline), "no matching reply")
-            sock.recv.side_effect = socket.timeout("PRIVATE")
-            self.assertEqual(lab.check_http_service(HOST, deadline), "no reply observed")
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from ipaddress import IPv4Address
+
+        for discover in (False, True):
+            replies = [("ACK <0.0>", "LF"), ("NACK (-101)", "LF"), ("NACK (-105)", "LF")]
+            with patch("lab.socket.create_connection"), patch("lab.read_field", side_effect=replies), \
+                    patch("lab.check_http_service", return_value="checked") as check, \
+                    redirect_stdout(StringIO()) as report, self.assertRaises(SystemExit):
+                lab.probe_report(IPv4Address("192.0.2.1"), 10002, discover=discover)
+            self.assertEqual([c.kwargs.get("multicast", False) for c in check.call_args_list],
+                             [True, False] if discover else [False])
+            self.assertEqual("Multicast question" in report.getvalue(), discover)
+            self.assertNotIn("192.0.2.1", report.getvalue())
 
     def test_report_never_echoes_unexpected_or_partial_replies(self):
         for reply in (b'ACK <"PRIVATE', b"ACK <PRIVATE>\ntrailing", b"ACK <\x81PRIVATE>\n"):

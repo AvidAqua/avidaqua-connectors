@@ -13,7 +13,7 @@ Enable **read-only** [GHL API access](https://www.aquariumcomputer.com/software/
 (ProfiLux 4 firmware **7.52+** for serial number reads, ESP WiFi firmware
 **7141+**; earlier 7.31+ firmware still works for this probe).
 [Download the ZIP](https://github.com/AvidAqua/avidaqua-connectors/archive/refs/heads/main.zip)
-and open a terminal in the extracted folder. On macOS, Linux, or Windows
+and extract the whole folder. Open a terminal there. On macOS, Linux, or Windows
 with Python 3.9+ and no C compiler, run this with your controller's LAN IP:
 
 ```sh
@@ -22,16 +22,21 @@ python3 lab.py probe 192.168.1.42 --report
 
 On Windows, use `py lab.py probe 192.168.1.42 --report`.
 
-Allow up to 30 seconds. The probe checks 32 sensor slots, one read at a
-time. It compares the serial number across two connections when available.
-It also asks that IP alone about its HTTP service (mDNS, UDP 5353).
-No LAN scan, files or uploads.
+Allow up to 30 seconds. The probe checks 32 sensor slots, compares the
+serial number across two connections when available, and asks that IP
+about its HTTP service (mDNS). It does not save or upload the report.
 
-The report includes **numeric readings**, firmware when available, reply
-framing and error codes, but no IPs, serial numbers or names. Review it and
+**To test automatic discovery** on a network you have permission to test,
+add `--discover` after `--report`. This sends one `_http._tcp` question to
+the local multicast group and ignores replies from other devices. A missing
+reply does not rule out discovery.
+
+The report includes **readings and setpoints**, firmware when available,
+reply framing and error codes. The Name column says only `set` or `empty`
+when readable. No IPs, serial numbers or personal names. Review it and
 [paste just the report into issue #1](https://github.com/AvidAqua/avidaqua-connectors/issues/1).
-Leave out the command (it contains your IP address). Fill in any `?` fields
-you can verify in GHL Connect.
+Even a partial report helps. Leave out the command (it contains your IP).
+Fill in any `?` fields you can verify in GHL Connect.
 
 For just one reading, replace `--report` with `--sensor 0` (or another index).
 
