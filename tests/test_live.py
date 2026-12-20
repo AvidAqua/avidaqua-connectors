@@ -9,6 +9,8 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
@@ -39,20 +41,22 @@ class LiveTests(unittest.TestCase):
             if record is not None:
                 command.extend(["--record", record])
             result = pool.submit(cli, *command)
-            connections = [[step] for step in script] if "--report" in args else [script]
-            for steps in connections:
-                with listener.accept()[0] as conn, conn.makefile("rb") as requests:
-                    conn.settimeout(3)
-                    for expected, first, *rest in steps:
-                        self.assertEqual(requests.readline(512), expected)
-                        conn.sendall(first)
-                        for part in rest:
-                            time.sleep(0.01)
-                            conn.sendall(part)
-                    if not keep_open:
-                        conn.shutdown(socket.SHUT_WR)
-                    self.assertEqual(requests.read(1), b"", "unexpected extra command")
-            return result.result()
+            with listener.accept()[0] as conn, conn.makefile("rb") as requests:
+                conn.settimeout(3)
+                for expected, first, *rest in script:
+                    self.assertEqual(requests.readline(512), expected)
+                    conn.sendall(first)
+                    for part in rest:
+                        time.sleep(0.01)
+                        conn.sendall(part)
+                if not keep_open:
+                    conn.shutdown(socket.SHUT_WR)
+                self.assertEqual(requests.read(1), b"", "unexpected extra command")
+            report = result.result()
+            listener.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                listener.accept()
+            return report
 
     def test_probe_split_reply(self):
         result = self.exchange(["probe"], [(PROBE, b"ACK <24.", b"412>\r", b"\n")])
@@ -94,19 +98,20 @@ class LiveTests(unittest.TestCase):
             b"GET SYSTEM FIRMWARE\n": b'ACK <"7.52">\n',
             b"GET SYSTEM SERIALNUMBER\n": b'ACK <"PRIVATE-SERIAL">\n',
         }
-        requests = [PROBE, b"GET SYSTEM SERIALNUMBER\n", b"GET SYSTEM SERIALNUMBER\n",
-                    b"GET SYSTEM FIRMWARE\n"]
-        requests += [f"GET SENSOR[{i}] ACTVALUE\n".encode() for i in range(1, 32)]
+        requests = [f"GET SENSOR[{i}] ACTVALUE\n".encode() for i in range(32)]
+        requests.append(b"GET SYSTEM FIRMWARE\n")
         requests += [f"GET SENSOR[{i}] ACTVALUE[{j}]\n".encode()
                      for i in (0, 3, 31) for j in range(3)]
         requests += [f"GET SENSOR[{i}] {field}\n".encode()
                      for i in (0, 3, 31) for field in ("DESVALUE", "DESCRIPTION")]
+        requests.append(b"GET SYSTEM SERIALNUMBER\n")
         script = [(request, replies.get(request, b"NACK (-104)\n")) for request in requests]
         report = self.exchange(["probe", "--report"], script)
         self.assertEqual(report.returncode, 0, report.stderr)
         self.assertEqual(report.stderr, "")
         self.assertIn("Controller firmware: 7.52", report.stdout)
-        self.assertIn("Serial read: text (hidden); matched on reconnect", report.stdout)
+        self.assertIn("Serial read: text (hidden)", report.stdout)
+        self.assertNotIn("reconnect", report.stdout)
         self.assertIn("CRLF, LF, no newline", report.stdout)
         self.assertIn("| 0 | 25.000 | 25.000 | 77.000 | NACK (-104) | 24.500 | set | ? |",
                       report.stdout)
@@ -119,9 +124,8 @@ class LiveTests(unittest.TestCase):
 
     def test_report_finds_indexed_only_slot_without_serial_support(self):
         missing = b"NACK (-104)\n"
-        script = [(PROBE, missing), (b"GET SYSTEM SERIALNUMBER\n", missing),
-                  (b"GET SYSTEM FIRMWARE\n", missing)]
-        script += [(f"GET SENSOR[{i}] ACTVALUE\n".encode(), missing) for i in range(1, 32)]
+        script = [(f"GET SENSOR[{i}] ACTVALUE\n".encode(), missing) for i in range(32)]
+        script.append((b"GET SYSTEM FIRMWARE\n", missing))
         for i in range(32):
             script.append((f"GET SENSOR[{i}] ACTVALUE[0]\n".encode(),
                            b"ACK <24.8>\n" if i == 7 else missing))
@@ -129,7 +133,8 @@ class LiveTests(unittest.TestCase):
                 script.extend([(b"GET SENSOR[7] ACTVALUE[1]\n", missing),
                                (b"GET SENSOR[7] ACTVALUE[2]\n", missing)])
         script.extend([(b"GET SENSOR[7] DESVALUE\n", missing),
-                       (b"GET SENSOR[7] DESCRIPTION\n", missing)])
+                       (b"GET SENSOR[7] DESCRIPTION\n", missing),
+                       (b"GET SYSTEM SERIALNUMBER\n", missing)])
         report = self.exchange(["probe", "--report", "--discover"], script)
         self.assertEqual(report.returncode, 0, report.stderr)
         self.assertNotIn("Multicast", report.stdout)  # Loopback never browses the network.
@@ -137,40 +142,36 @@ class LiveTests(unittest.TestCase):
         self.assertIn("NACK (-104) on 31 other sensor slots", report.stdout)
         self.assertIn("| 7 | NACK (-104) | 24.8 |", report.stdout)
 
-    def test_report_does_not_confirm_a_changed_serial(self):
-        result = self.exchange(["probe", "--report"], [
-            (PROBE, b"ACK <8.3>\n"),
-            (b"GET SYSTEM SERIALNUMBER\n", b"ACK <123456>\n"),
-            (b"GET SYSTEM SERIALNUMBER\n", b"ACK <654321>\n"),
-        ])
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Could not confirm the same serial on reconnect", result.stdout)
-        for value in ("123456", "654321"):
-            self.assertNotIn(value, result.stdout + result.stderr)
+    def test_report_stops_on_lost_framing_or_disconnect_without_reconnecting(self):
+        for reply in (b"ACK <8.", b"\r\n", b"unexpected\n"):
+            result = self.exchange(["probe", "--report"], [
+                (PROBE, b"ACK <8.3>"), (b"GET SENSOR[1] ACTVALUE\n", reply),
+            ])
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Partial report", result.stdout)
+            self.assertIn("| 0 | 8.3 |", result.stdout)
+            self.assertNotIn("| 1 |", result.stdout)
 
-    def test_discovery_requires_report_and_never_contacts_a_denied_target_again(self):
-        result = cli("probe", HOST, "--discover")
-        self.assertIn("--discover requires --report", result.stderr)
-        result = self.exchange(["probe", "--report", "--discover"], [(PROBE, b"NACK (-105)")])
-        self.assertIn("NACK (-105)", result.stdout)
-        self.assertNotIn("Multicast", result.stdout)
-
-    def test_report_only_browses_on_explicit_request(self):
+    def test_discovery_is_independent_of_tcp_and_multicast_is_opt_in(self):
         import lab
-        from contextlib import redirect_stdout
-        from io import StringIO
-        from ipaddress import IPv4Address
-
-        for discover in (False, True):
-            replies = [("ACK <0.0>", "LF"), ("NACK (-101)", "LF"), ("NACK (-105)", "LF")]
-            with patch("lab.socket.create_connection"), patch("lab.read_field", side_effect=replies), \
+        for flags in (["--discover"], ["--report"], ["--discover", "--report"]):
+            with patch.object(sys, "argv", ["lab.py", "probe", "192.168.1.42", *flags]), \
+                    patch("lab.socket.create_connection", side_effect=TimeoutError) as tcp, \
                     patch("lab.check_http_service", return_value="checked") as check, \
-                    redirect_stdout(StringIO()) as report, self.assertRaises(SystemExit):
-                lab.probe_report(IPv4Address("192.0.2.1"), 10002, discover=discover)
+                    redirect_stdout(StringIO()) as report:
+                if "--report" in flags:
+                    with self.assertRaises(SystemExit):
+                        lab.main()
+                    tcp.assert_called_once()
+                    self.assertIn("TCP timed out", report.getvalue())
+                else:
+                    lab.main()
+                    tcp.assert_not_called()
+            discover = "--discover" in flags
             self.assertEqual([c.kwargs.get("multicast", False) for c in check.call_args_list],
                              [True, False] if discover else [False])
             self.assertEqual("Multicast question" in report.getvalue(), discover)
-            self.assertNotIn("192.0.2.1", report.getvalue())
+            self.assertNotIn("192.168.1.42", report.getvalue())
 
     def test_report_never_echoes_unexpected_or_partial_replies(self):
         for reply in (b'ACK <"PRIVATE', b"ACK <PRIVATE>\ntrailing", b"ACK <\x81PRIVATE>\n"):
@@ -188,11 +189,10 @@ class LiveTests(unittest.TestCase):
 
     def test_report_redacts_numeric_ids_and_unrecognized_firmware(self):
         import lab
-        self.assertEqual(lab.report_field(lambda _: "ACK <123456>", lab.GHL_SERIAL),
-                         "numeric (hidden); matched on reconnect")
+        self.assertEqual(lab.report_field(lab.GHL_SERIAL, "ACK <123456>"), "numeric (hidden)")
         for request, reply in ((lab.GHL_SERIAL, 'ACK <"SN-\ufffd">'),
                                ("GET SYSTEM FIRMWARE", 'ACK <"7.52 PRIVATE">')):
-            self.assertEqual(lab.report_field(lambda _: reply, request), "unrecognized (hidden)")
+            self.assertEqual(lab.report_field(request, reply), "unrecognized (hidden)")
         result = cli("probe", "--report", HOST + ":10002")
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn(HOST, result.stdout + result.stderr)

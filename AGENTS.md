@@ -5,18 +5,18 @@ If asked to help with discovery, collect evidence first. No driver or PR yet.
 1. Use the latest `main` from AvidAqua/avidaqua-connectors. Ask the owner
    for the controller's local IPv4 address and permission to run read-only
    checks and one multicast question on their LAN. Never guess the address.
-2. With permission, run `py lab.py probe <IP> --report --discover` on Windows
-   (`python3` on macOS/Linux). Without multicast permission, omit `--discover`.
-   Do not scan other addresses, change settings or collect raw logs.
-3. Ask the owner to read the measurement, value and unit from GHL Connect
-   under Control > Sensors. Leave uncertain matches as `?`. Do not infer
-   types from setpoints, rescale pH or assume a zero means a disconnected probe.
-4. If the owner already has an integration, check its source locally with
-   permission. Note how it finds the controller, which GETs it uses and
-   whether pH scaling comes from a real comparison or a fallback in code.
-   Do not copy code, identifiers or private files into the report.
-5. Give the owner the sanitized report and short findings to review for
-   issue #1. Do not include the command, screenshots or raw device replies.
+2. With multicast permission, run `py lab.py probe <IP> --discover` on
+   Windows (`python3` on macOS/Linux). This is mDNS only. Keep the multicast
+   and direct results separate. Never scan other addresses.
+3. For the optional coexistence test, confirm that other API clients are
+   idle. With permission, use the README's isolated environment and run
+   `--coexist` once. The probe supplies both clients. Do not stop services,
+   change settings, retry failures or use an away address.
+4. No sensor report is needed for these tests. If requested separately,
+   `--report` uses one TCP session. Only fill in types and units that the
+   owner verifies in GHL Connect. Never rescale pH by guessing.
+5. Give the owner the sanitized output to review for issue #1. Leave out
+   commands, IPs, names, serials, screenshots, exceptions and raw logs.
 
 # Connector work
 

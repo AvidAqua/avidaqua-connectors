@@ -5,6 +5,7 @@
 import argparse
 import ipaddress
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -27,6 +28,8 @@ GHL_COMPLETE_REPLY = re.compile(
 GHL_NUMERIC_REPLY = re.compile(r"ACK <[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)>")
 GHL_NACK_REPLY = re.compile(r"NACK \(-[0-9]+\)")
 GHL_SERIAL = "GET SYSTEM SERIALNUMBER"
+GHL_FIRMWARE = "GET SYSTEM FIRMWARE"
+GHL_VERSION = re.compile(r'ACK <("?)V?([0-9]{1,2}\.[0-9]{1,3})\1>')
 
 
 def compile_c(binary, *sources):
@@ -114,24 +117,21 @@ class ReportStopped(Exception):
     """Fixed messages only. Never include a reply or an underlying exception."""
 
 
-def report_field(read, request):
+def report_field(request, reply):
     """Allow only field-specific data. Never copy a raw reply to the report."""
-    reply = read(request)
     if re.fullmatch(r"NACK \(-[0-9]{3}\)", reply):
         return reply
     if request == GHL_SERIAL:
-        # Only compare lossless ASCII identifiers that fit the connector contract.
+        # Only recognize lossless ASCII identifiers that fit the connector contract.
         if re.fullmatch(r"ACK <[0-9]{1,39}>", reply):
             kind = "numeric"
         elif re.fullmatch(r'ACK <"[A-Za-z0-9._-]{1,39}">', reply):
             kind = "text"
         else:
             return "unrecognized (hidden)"
-        if read(request) != reply:
-            raise ReportStopped("Could not confirm the same serial on reconnect (hidden).")
-        return f"{kind} (hidden); matched on reconnect"
-    elif request == "GET SYSTEM FIRMWARE":
-        version = re.fullmatch(r'ACK <("?)V?([0-9]{1,2}\.[0-9]{1,3})\1>', reply)
+        return f"{kind} (hidden)"
+    elif request == GHL_FIRMWARE:
+        version = GHL_VERSION.fullmatch(reply)
         if version:
             return version[2]
     elif request.endswith(" DESCRIPTION"):
@@ -146,8 +146,102 @@ def report_field(read, request):
     return "unrecognized (hidden)"
 
 
-def probe_report(address, port, *, discover=False):
-    """One controller, one GET at a time. No captures, traces or uploads."""
+def discover_http(address, multicast):
+    """Run before any API connection so a busy controller can't block discovery."""
+    if address.is_loopback:
+        print("- mDNS: not checked on loopback")
+        return
+    deadline = time.monotonic() + 3
+    if multicast:
+        result = check_http_service(address, deadline, multicast=True)
+        print(f"- Multicast question (`_http._tcp`): {result}")
+    result = check_http_service(address, deadline)
+    print(f"- Direct mDNS (`_http._tcp`): {result}")
+
+
+def websocket_read(ws, request, pattern):
+    """A text frame is one command. Ignore greetings, not unrelated traffic."""
+    ws.send(request)
+    deadline = time.monotonic() + 3
+    answer = None
+    for _ in range(8):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        try:
+            frame = ws.recv(timeout=remaining)
+        except TimeoutError:
+            if answer is not None:
+                return answer
+            raise
+        if not isinstance(frame, str):
+            raise ReportStopped("Expected a WebSocket text reply.")
+        line = frame.rstrip("\r\n")
+        if re.fullmatch(r"greetings client #[0-9]+", line):
+            continue
+        if line.startswith("server->count()"):
+            if line != "server->count() #1":
+                raise ReportStopped("Cannot isolate this WebSocket client.")
+            continue
+        if not pattern.fullmatch(line) or (answer is not None and line != answer):
+            raise ReportStopped("Unexpected WebSocket traffic or rejected GET.")
+        # Some units send identical replies twice, others only once.
+        if answer is None:
+            answer = line
+            deadline = time.monotonic() + GHL_FRAME_GRACE_SECONDS
+    raise ReportStopped("Too many WebSocket replies.")
+
+
+def probe_coexistence(address, port, ws_port=80):
+    """Check alternating replies, not just two successful handshakes."""
+    try:
+        from websockets.exceptions import WebSocketException
+        from websockets.sync.client import connect
+    except ImportError:
+        print("- Coexistence: not run. Requires Python 3.11+ and websockets 17.4.")
+        raise SystemExit(1) from None
+
+    logger = logging.Logger("probe")
+    logger.disabled = True  # Library diagnostics may include private data.
+    stage = "WebSocket connection"
+    try:
+        # Preconnect to the selected IP only; no proxy, redirects or reconnects.
+        with socket.create_connection((str(address), ws_port), timeout=3) as transport, \
+                connect(f"ws://{address}:{ws_port}/ghl-api/", sock=transport, proxy=None,
+                        compression=None, max_size=MAX_REPLY, logger=logger,
+                        open_timeout=3, close_timeout=1, ping_interval=None) as ws:
+            stage = "WebSocket firmware read"
+            firmware = websocket_read(ws, GHL_FIRMWARE, GHL_VERSION)
+            print("- WebSocket before TCP: firmware read OK")
+            stage = "TCP connection"
+            with socket.create_connection((str(address), port), timeout=3) as sock:
+                stage = "TCP sensor read"
+                value, _ = read_field(sock, "GET SENSOR[0] ACTVALUE", time.monotonic() + 3)
+                if not GHL_NUMERIC_REPLY.fullmatch(value):
+                    raise ReportStopped("Expected a numeric sensor reply.")
+                print("- TCP with WebSocket open: sensor read OK")
+                stage = "WebSocket clock read with TCP open"
+                websocket_read(ws, "GET SYSTEM UNIXTIME", re.compile(r'ACK <"[0-9]{10}">'))
+                print("- WebSocket with TCP open: clock read OK")
+                stage = "TCP firmware cross-check"
+                version, _ = read_field(sock, GHL_FIRMWARE, time.monotonic() + 3)
+                if version != firmware:
+                    raise ReportStopped("Firmware replies did not match.")
+                try:
+                    ws.recv(timeout=GHL_FRAME_GRACE_SECONDS)
+                except TimeoutError:
+                    pass
+                else:
+                    raise ReportStopped("Extra WebSocket traffic after TCP read.")
+    except (ReportStopped, WebSocketException, OSError, EOFError, ValueError) as exc:
+        detail = str(exc) if isinstance(exc, ReportStopped) else "No usable reply."
+        print(f"- Coexistence: inconclusive at {stage}. {detail} No retry.")
+        raise SystemExit(1) from None
+    print("- Coexistence: alternating reads passed on both open connections.")
+
+
+def probe_report(address, port):
+    """One TCP session, one outstanding GET. Never retry a lost connection."""
     deadline = time.monotonic() + 30
     frames = set()
     slots = {}
@@ -155,37 +249,28 @@ def probe_report(address, port, *, discover=False):
     stopped = None
 
     def read(request):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        if time.monotonic() >= deadline:
             raise TimeoutError
-        # Isolate responses: some controllers omit the line ending or close
-        # after one GET. A delayed reply must never be assigned to another field.
-        with socket.create_connection((str(address), port), timeout=min(3, remaining)) as sock:
-            reply, framing = read_field(sock, request, deadline)
+        reply, framing = read_field(sock, request, deadline)
+        if not GHL_COMPLETE_REPLY.fullmatch(reply.encode("utf-8")):
+            raise ValueError
         frames.add(framing)
         if reply == "NACK (-105)":
             raise ReportStopped("NACK (-105). Check read-only API access.")
-        return reply
+        return report_field(request, reply)
 
     def sensor(index, field="ACTVALUE"):
-        value = report_field(read, f"GET SENSOR[{index}] {field}")
+        value = read(f"GET SENSOR[{index}] {field}")
         slots.setdefault(index, []).append(value)
 
     def has_value(fields):
         # A name or setpoint alone is not a measurement.
         return any(not field.startswith(("NACK", "unrecognized")) for field in fields[:4])
 
-    try:
-        sensor(0)
-        system["Serial read"] = report_field(read, GHL_SERIAL)
-        if not address.is_loopback:
-            if discover:
-                system["Multicast question (`_http._tcp`)"] = check_http_service(
-                    address, deadline, multicast=True)
-            system["Direct mDNS (`_http._tcp`)"] = check_http_service(address, deadline)
-        system["Controller firmware"] = report_field(read, "GET SYSTEM FIRMWARE")
-        for index in range(1, 32):
+    def collect():
+        for index in range(32):
             sensor(index)
+        system["Controller firmware"] = read(GHL_FIRMWARE)
         # GHL documents both spellings. If no short read worked, try the
         # indexed form even on slots that rejected the short form.
         indexed_only = not any(map(has_value, slots.values()))
@@ -200,16 +285,21 @@ def probe_report(address, port, *, discover=False):
             if has_value(fields):
                 sensor(index, "DESVALUE")
                 sensor(index, "DESCRIPTION")
+        # No later field may consume a delayed numeric identifier.
+        system["Serial read"] = read(GHL_SERIAL)
+
+    try:
+        with socket.create_connection((str(address), port), timeout=3) as sock:
+            collect()
     except ReportStopped as exc:
         stopped = str(exc)
     except (TimeoutError, socket.timeout):
-        stopped = "Timed out waiting for a reply."
+        stopped = "TCP timed out. Another client may be active. No retry."
     except OSError:
         stopped = "Connection failed. Check the local network and read-only API access."
     except ValueError:
         stopped = "Incomplete or invalid reply (hidden)."
 
-    print("### ProfiLux read-only report")
     if stopped:
         print(f"- Partial report: {stopped}")
     for label, result in system.items():
@@ -346,7 +436,7 @@ def test(folder):
 def live(args, folder):
     if not 1 <= args.port <= 65535:
         raise ValueError("port must be in 1..65535")
-    if args.command == "probe" and args.sensor < 0:
+    if args.command == "probe" and args.sensor is not None and args.sensor < 0:
         raise ValueError("sensor index must be non-negative")
     if args.command == "live" and args.record and args.record.resolve().is_relative_to(ROOT):
         raise ValueError("record outside this repository; raw captures contain private data")
@@ -358,8 +448,15 @@ def live(args, folder):
             address in ipaddress.ip_network(net)
             for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))):
         raise ValueError("use a local IPv4 address")
-    if args.command == "probe" and args.report:
-        return probe_report(address, args.port, discover=args.discover)
+    if args.command == "probe" and (args.report or args.discover or args.coexist):
+        print("### ProfiLux read-only report")
+        if args.discover or args.report:
+            discover_http(address, args.discover)
+        if args.coexist:
+            return probe_coexistence(address, args.port)
+        if args.report:
+            return probe_report(address, args.port)
+        return
     binary = build(folder, args.connector) if args.command == "live" else None
     history = []
     with socket.create_connection((str(address), args.port), timeout=3) as sock:
@@ -371,10 +468,11 @@ def live(args, folder):
             return reply, framing
 
         if args.command == "probe":
-            request = f"GET SENSOR[{args.sensor}] ACTVALUE"
+            index = args.sensor or 0
+            request = f"GET SENSOR[{index}] ACTVALUE"
             reply, framing = exchange(request)
             if GHL_NUMERIC_REPLY.fullmatch(reply):
-                print(f"Connected ({framing}). Sensor {args.sensor}: {reply[5:-1]} (type and unit unknown)")
+                print(f"Connected ({framing}). Sensor {index}: {reply[5:-1]} (type and unit unknown)")
                 return
             if reply == "NACK (-105)":
                 raise ValueError(
@@ -414,11 +512,13 @@ def main():
     replay_cmd.add_argument("-v", "--verbose", action="store_true", help="print each GET request and reply to stderr")
     probe = commands.add_parser("probe", help="check a ProfiLux sensor read without a driver")
     mode = probe.add_mutually_exclusive_group()
-    mode.add_argument("--sensor", type=int, default=0, help="known sensor index (default: 0)")
+    mode.add_argument("--sensor", type=int, help="known sensor index (default: 0)")
     mode.add_argument("--report", action="store_true",
                       help="read up to 32 slots and print a GitHub report including numeric values")
+    mode.add_argument("--coexist", action="store_true",
+                      help="check alternating WebSocket and TCP reads (optional websockets package)")
     probe.add_argument("--discover", action="store_true",
-                       help="with --report, send one multicast HTTP service question on your LAN")
+                       help="test multicast and direct mDNS; alone, opens no API connection")
     run = commands.add_parser("live", help="poll one local controller once")
     run.add_argument("connector")
     run.add_argument("--record", type=Path, help="write a private transcript (includes IDs)")
@@ -427,8 +527,8 @@ def main():
         cmd.add_argument("host", help="controller LAN IPv4 address")
         cmd.add_argument("--port", default=10002, type=int)
     args = parser.parse_args()
-    if args.command == "probe" and args.discover and not args.report:
-        parser.error("--discover requires --report")
+    if args.command == "probe" and args.discover and args.sensor is not None:
+        parser.error("use --discover alone or with --report or --coexist")
     with tempfile.TemporaryDirectory() as temp:
         folder = Path(temp)
         if args.command == "test":

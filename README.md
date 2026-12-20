@@ -22,14 +22,14 @@ python3 lab.py probe 192.168.1.42 --report
 
 On Windows, use `py lab.py probe 192.168.1.42 --report`.
 
-Allow up to 30 seconds. The probe checks 32 sensor slots, compares the
-serial number across two connections when available, and asks that IP
-about its HTTP service (mDNS). It does not save or upload the report.
+Allow about 30 seconds. The probe asks that IP about its HTTP service
+(mDNS), then checks 32 sensor slots in **one TCP session**. Run it when
+other API clients are idle. If it stops, don't retry in a loop.
 
-**To test automatic discovery** on a network you have permission to test,
-add `--discover` after `--report`. This sends one `_http._tcp` question to
-the local multicast group and ignores replies from other devices. A missing
-reply does not rule out discovery.
+**Discovery only:** use `--discover` instead of `--report` on a network
+you have permission to test. No API access needed. It asks for `_http._tcp`
+by multicast and directly, ignoring other devices' replies. No reply is
+inconclusive. You can also add `--discover` to either API test.
 
 The report includes **readings and setpoints**, firmware when available,
 reply framing and error codes. The Name column says only `set` or `empty`
@@ -39,6 +39,29 @@ Even a partial report helps. Leave out the command (it contains your IP).
 Fill in any `?` fields you can verify in GHL Connect.
 
 For just one reading, replace `--report` with `--sensor 0` (or another index).
+
+<details>
+<summary>Optional: can WebSocket and TCP read at the same time?</summary>
+
+Only run this with the owner's permission when other API clients are idle.
+It opens one local WebSocket (`/ghl-api/` on port 80) and one TCP session
+(port 10002). It alternates read-only commands, checks both replies and
+closes both connections. It does not retry. A pass covers this short test,
+not continuous polling or multiple independent WebSocket clients.
+
+Only this test needs Python 3.11+ and the optional `websockets` package.
+On Windows, from the extracted folder:
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --only-binary=:all: websockets==17.4
+.\.venv\Scripts\python.exe lab.py probe 192.168.1.42 --coexist
+```
+
+On macOS or Linux use `python3` instead of `py` and `.venv/bin/python`
+instead of `.venv\Scripts\python.exe`.
+
+</details>
 
 > **Before writing a GHL driver:** GHL API 1.1 is reported to omit sensor
 > types and units on generic `SENSOR[n]` channels. Confirm what your
