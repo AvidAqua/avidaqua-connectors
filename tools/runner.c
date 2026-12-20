@@ -23,12 +23,13 @@ int main(void)
 {
     alarm(35);  // Bound a stuck parser even during offline replay.
     static const char *const units[] = {
-        [AA_TEMP_C] = "temp_c", [AA_PH] = "ph",
-        [AA_ORP_MV] = "orp_mv", [AA_SALINITY_PPT] = "salinity_ppt"
+        [AA_TEMP_C] = "temp_c", [AA_PH] = "ph", [AA_ORP_MV] = "orp_mv",
+        [AA_SALINITY_PPT] = "salinity_ppt", [AA_SALINITY_PSU] = "salinity_psu"
     };
     aa_snapshot out;
-    if (!aa_collect(AA_DRIVER, exchange, NULL, &out)) {
-        puts("REJECT");
+    const char *error = NULL;
+    if (!aa_collect(AA_DRIVER, exchange, NULL, &out, &error)) {
+        printf("REJECT\t%s\n", error ? error : "poll rejected");
         return 0;
     }
     printf("OK\t%s\n", out.device_id);

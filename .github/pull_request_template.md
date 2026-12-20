@@ -1,5 +1,7 @@
 Controller model and firmware:
 
+Observed reply framing (LF, CRLF, or no newline):
+
 Supported readings, units and stable ID source:
 
 Protocol reference and limitations:

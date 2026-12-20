@@ -18,6 +18,12 @@ import time
 ROOT = Path(__file__).resolve().parent
 DRIVERS = ROOT / "connectors"
 MAX_REPLY = 512  # TCP bound also applies to the standalone, compiler-free probe.
+GHL_FRAME_GRACE_SECONDS = 0.15
+GHL_COMPLETE_REPLY = re.compile(
+    rb'^(?:ACK <[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)>|ACK <"[^"\r\n]*">|NACK \(-[0-9]+\))$'
+)
+GHL_NUMERIC_REPLY = re.compile(r"ACK <[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)>")
+GHL_NACK_REPLY = re.compile(r"NACK \(-[0-9]+\)")
 
 
 def compile_c(binary, *sources):
@@ -37,17 +43,79 @@ def build(folder, name):
     return binary
 
 
-def poll(binary, exchange):
+def decode_reply(raw):
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    try:
+        return raw.decode("cp1252")
+    except UnicodeDecodeError:
+        if raw.startswith(b'ACK <"') and raw.endswith(b'">'):
+            return raw.decode("cp1252", errors="replace")
+        raise ValueError("reply has invalid character encoding") from None
+
+
+def read_reply(sock, deadline):
+    line = b""
+    while b"\n" not in line:
+        remaining = deadline - time.monotonic()
+        complete = bool(GHL_COMPLETE_REPLY.fullmatch(line))
+        if remaining <= 0:
+            if complete:
+                return line, "no newline"
+            if line:
+                raise ValueError(
+                    f"Timed out waiting for end of reply "
+                    f"(received {len(line)} bytes: {line[:64]!r})"
+                )
+            raise TimeoutError("poll deadline exceeded")
+        sock.settimeout(min(GHL_FRAME_GRACE_SECONDS if complete else 3, remaining))
+        try:
+            chunk = sock.recv(1024)
+        except TimeoutError:
+            if complete:
+                return line, "no newline"
+            if line:
+                raise ValueError(
+                    f"Timed out waiting for end of reply "
+                    f"(received {len(line)} bytes: {line[:64]!r})"
+                ) from None
+            raise
+        if not chunk:
+            if complete:
+                return line, "no newline"
+            raise ValueError("connection closed before end of reply")
+        line += chunk
+        if len(line) > MAX_REPLY + 2:
+            raise ValueError("reply too long")
+    body, _, extra = line.partition(b"\n")
+    if extra:
+        raise ValueError("unexpected data after reply")
+    framing = "CRLF" if body.endswith(b"\r") else "LF"
+    return body.removesuffix(b"\r"), framing
+
+
+def poll(binary, exchange, *, verbose=False):
     with subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          text=True, encoding="ascii") as proc:
+                          text=True, encoding="utf-8") as proc:
         # aa_get owns the query grammar. Only relay single GET lines.
         while (line := proc.stdout.readline()).startswith("GET "):
-            reply = exchange(line.rstrip("\n"))
+            request = line.rstrip("\n")
+            if verbose:
+                print(f"> {request}", file=sys.stderr)
+            reply = exchange(request)
             if reply is None:  # Simulate a lost connection at this request.
+                if verbose:
+                    print("< (disconnect)", file=sys.stderr)
                 proc.stdin.close()
                 continue
             if not isinstance(reply, str) or "\n" in reply or "\r" in reply:
                 raise ValueError("expected one reply line")
+            if len(reply.encode("utf-8")) > MAX_REPLY:
+                raise ValueError("reply too long")
+            if verbose:
+                print(f"< {reply}", file=sys.stderr)
             proc.stdin.write(reply + "\n")
             proc.stdin.flush()
 
@@ -57,16 +125,18 @@ def poll(binary, exchange):
             rows.append([channel, label, unit, None if value == "-" else float(value)])
         if proc.wait() != 0:
             raise ValueError("connector crashed")
-        if line == "REJECT\n" and not rows:
-            return None
+        if (line == "REJECT\n" or line.startswith("REJECT\t")) and not rows:
+            reason = line[7:].rstrip("\n") if line.startswith("REJECT\t") else None
+            return None, reason
         if not line.startswith("OK\t") or not rows:
             raise ValueError("connector exited without a valid result")
-        return {"device_id": line[3:].rstrip("\n"), "readings": rows}
+        return {"device_id": line[3:].rstrip("\n"), "readings": rows}, None
 
 
-def difference(expected, actual):
+def difference(expected, actual, reason=None):
     if actual is None:
-        return "connector rejected the poll; expected readings"
+        detail = f" ({reason})" if reason else ""
+        return f"connector rejected the poll{detail}; expected readings"
     if expected is None:
         return "expected rejection, but the connector accepted the poll"
     if expected["device_id"] != actual["device_id"]:
@@ -80,7 +150,7 @@ def difference(expected, actual):
     return f"expected {len(want)} readings, got {len(got)}"
 
 
-def replay(binary, path, *, check_disconnects=False):
+def replay(binary, path, *, check_disconnects=False, verbose=False):
     case = json.loads(path.read_text(encoding="utf-8"))
     script = iter(case["exchange"])
 
@@ -90,16 +160,18 @@ def replay(binary, path, *, check_disconnects=False):
             raise ValueError(f"{path}: expected {expected!r}, got {request!r}")
         return reply
 
-    result = poll(binary, respond)
+    result, reason = poll(binary, respond, verbose=verbose)
     for remaining in script:
-        raise ValueError(f"{path}: connector stopped before {remaining[0]}")
+        detail = f" ({reason})" if reason else ""
+        raise ValueError(f"{path}: connector stopped before {remaining[0]}{detail}")
     if result != case["expect"]:
-        raise ValueError(f"{path}: {difference(case['expect'], result)}")
+        raise ValueError(f"{path}: {difference(case['expect'], result, reason)}")
     if result and check_disconnects:
         # Drop each reply in turn, including after the first good reading.
         for index, (request, _) in enumerate(case["exchange"]):
             prefix = iter(case["exchange"][:index])
-            if poll(binary, lambda _: next(prefix, (None, None))[1]) is not None:
+            disconnected, _ = poll(binary, lambda _: next(prefix, (None, None))[1])
+            if disconnected is not None:
                 raise ValueError(f"{path}: published after losing {request}")
     print(f"{binary.name}/{path.name}: " + ("matched" if result else "rejected as expected"))
     if result:
@@ -146,39 +218,40 @@ def live(args, folder):
 
         def exchange(request):
             sock.sendall((request + "\n").encode("ascii"))
-            line = b""
-            while b"\n" not in line:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("poll deadline exceeded")
-                sock.settimeout(min(3, remaining))
-                chunk = sock.recv(1024)
-                if not chunk:
-                    raise ValueError("connection closed before end of reply")
-                line += chunk
-                if len(line) > MAX_REPLY + 2:
-                    raise ValueError("reply too long")
-            body, _, extra = line.partition(b"\n")
-            if extra:
-                raise ValueError("unexpected data after reply")
-            reply = body.removesuffix(b"\r").decode("ascii")
-            if len(reply) > MAX_REPLY:
+            body, framing = read_reply(sock, deadline)
+            reply = decode_reply(body)
+            if "\r" in reply or "\n" in reply:
+                raise ValueError("unexpected control character in reply")
+            if len(reply.encode("utf-8")) > MAX_REPLY:
                 raise ValueError("reply too long")
             history.append([request, reply])
-            return reply
+            return reply, framing
 
         if args.command == "probe":
             request = f"GET SENSOR[{args.sensor}] ACTVALUE"
-            reply = exchange(request)
-            if not re.fullmatch(r"ACK <[+-]?[0-9]+(?:\.[0-9]+)?>", reply):
-                raise ValueError(f"No numeric reply. Try {request} in the GHL test console.")
-            print(f"Connected. Sensor {args.sensor}: {reply[5:-1]} (type and unit unknown)")
-            return
+            reply, framing = exchange(request)
+            if GHL_NUMERIC_REPLY.fullmatch(reply):
+                print(f"Connected ({framing}). Sensor {args.sensor}: {reply[5:-1]} (type and unit unknown)")
+                return
+            if reply == "NACK (-105)":
+                raise ValueError(
+                    f"Controller returned {reply}. Check that read-only GHL API access is enabled, "
+                    f"or compare {request} in the GHL test console."
+                )
+            if GHL_NACK_REPLY.fullmatch(reply):
+                raise ValueError(
+                    f"Controller returned {reply}. Try another --sensor index or compare {request} "
+                    f"in the GHL test console."
+                )
+            raise ValueError(
+                f"No numeric reply (got {reply[:64]!r}). Try {request} in the GHL test console."
+            )
 
-        result = poll(binary, exchange)
+        result, reason = poll(binary, lambda req: exchange(req)[0], verbose=args.verbose)
         if not result:
             last = history[-1][0] if history else "no requests"
-            raise ValueError(f"connector rejected the poll (last read: {last})")
+            detail = f"{reason}; last read: {last}" if reason else f"last read: {last}"
+            raise ValueError(f"connector rejected the poll ({detail})")
         if args.record:
             fd = os.open(args.record, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as file:
@@ -195,11 +268,13 @@ def main():
     replay_cmd = commands.add_parser("replay", help="check one offline transcript")
     replay_cmd.add_argument("connector")
     replay_cmd.add_argument("case", type=Path)
+    replay_cmd.add_argument("-v", "--verbose", action="store_true", help="print each GET request and reply to stderr")
     probe = commands.add_parser("probe", help="check a ProfiLux sensor read without a driver")
     probe.add_argument("--sensor", type=int, default=0, help="known sensor index (default: 0)")
     run = commands.add_parser("live", help="poll one local controller once")
     run.add_argument("connector")
     run.add_argument("--record", type=Path, help="write a private transcript (includes IDs)")
+    run.add_argument("-v", "--verbose", action="store_true", help="print each GET request and reply to stderr")
     for cmd in (probe, run):
         cmd.add_argument("host", help="controller LAN IPv4 address")
         cmd.add_argument("--port", default=10002, type=int)
@@ -209,7 +284,7 @@ def main():
         if args.command == "test":
             test(folder)
         elif args.command == "replay":
-            replay(build(folder, args.connector), args.case)
+            replay(build(folder, args.connector), args.case, verbose=args.verbose)
         else:
             live(args, folder)
 

@@ -12,7 +12,8 @@ static bool sensor(aa_poll *poll, const char *query, const char *id,
     const char *s = aa_get(poll, query);
     if (!s) return false;
     if (!strcmp(s, "OFF")) return aa_add(poll, id, name, metric, AA_UNAVAILABLE, 0);
-    if (s[strspn(s, "0123456789.")]) return false;
+    const char *digits = (s[0] == '+' || s[0] == '-') ? s + 1 : s;
+    if (!*digits || digits[strspn(digits, "0123456789.")]) return false;
     char *end;
     errno = 0;
     double value = strtod(s, &end);
