@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Browse HTTP services or check one known controller. Never print network identifiers."""
+"""Browse HTTP services and optionally compare controller addresses locally."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 import re
 import socket
 import struct
@@ -29,7 +29,7 @@ def _name(data, pos):
             end = end or pos + 2
             pos = limit = pointer
         elif size <= 63:
-            labels.append(data[pos + 1:pos + 1 + size].lower())
+            labels.append(data[pos + 1:pos + 1 + size])
             pos += 1 + size
         else:
             raise ValueError
@@ -38,24 +38,30 @@ def _name(data, pos):
 
 def _marker(label):
     for prefix in ("ProfiLux", "GHLDEV", "GHL"):
-        if label.startswith(prefix.lower().encode("ascii")):
+        if label.lower().startswith(prefix.lower().encode("ascii")):
             return prefix
     return "other"
 
 
-def _txt_marker(data):
-    # TXT is length-prefixed. A substring in an arbitrary value is not a brand.
+def _txt_fields(data):
     pos = 0
     while pos < len(data):
         end = pos + 1 + data[pos]
         if end > len(data):
-            return "malformed"
-        key, _, value = data[pos + 1:end].lower().partition(b"=")
+            yield b"malformed", b""
+            return
+        key, _, value = data[pos + 1:end].partition(b"=")
+        if key:
+            yield key.lower(), value
+        pos = end
+
+
+def _txt_marker(data):
+    for key, value in _txt_fields(data):
         if key in (b"brand", b"vendor", b"manufacturer", b"model", b"product", b"device"):
             marker = _marker(value)
             if marker != "other":
                 return marker
-        pos = end
     return "no brand marker" if data else "none"
 
 
@@ -66,10 +72,11 @@ def _records(data):
     if questions and not data[12:].lower().startswith(QUESTION):
         raise ValueError
     pos = 12 + questions * len(QUESTION)
-    instances = set()
+    instances = {}
     services, txt, hosts = {}, {}, {}
     for i in range(answers + authority + extra):
         owner, pos = _name(data, pos)
+        owner = tuple(part.lower() for part in owner)
         kind, cls, ttl, size = struct.unpack_from("!HHIH", data, pos)
         start = pos + 10
         pos = start + size
@@ -79,30 +86,34 @@ def _records(data):
             continue
         if kind == 12 and i < answers and owner == HTTP:  # PTR
             name, end = _name(data, start)
-            if end == pos and len(name) == 4 and name[1:] == HTTP:
-                instances.add(name)
+            key = tuple(part.lower() for part in name)
+            if end == pos and len(key) == 4 and key[1:] == HTTP:
+                instances[key] = (name[0], ttl)
         elif kind == 33 and size > 6 and owner[1:] == HTTP:  # SRV
             target, end = _name(data, start + 6)
             if end == pos and target:
                 port, = struct.unpack_from("!H", data, start + 4)
-                services[owner] = (target, port)
+                services[owner] = (tuple(part.lower() for part in target), port, b".".join(target))
         elif kind == 16 and owner[1:] == HTTP:  # TXT
-            txt[owner] = _txt_marker(data[start:pos])
+            txt[owner] = data[start:pos]
         elif kind == 1 and size == 4:  # A
             hosts.setdefault(owner, set()).add(data[start:pos])
 
     return instances, services, txt, hosts
 
 
-def _summary(data, address):
+def _summary(data, address, *, private=False):
     instances, services, txt, hosts = _records(data)
     if not instances:
         raise ValueError
+    if private:
+        return "\n".join(_service_details(names, services.get(instance), txt.get(instance, b""))
+                         for instance, names in instances.items())
     instance = min(instances)
     # Report only fixed categories, never a name, identifier, TXT key or value.
     result = ["PTR reply observed", "instance prefix: " + _marker(instance[0])]
     if instance in services:
-        host, port = services[instance]
+        host, port, _ = services[instance]
         result.append("host prefix: " + _marker(host[0]))
         result.append("HTTP port: " + (str(port) if port in (80, 443) else "other"))
         if host in hosts:
@@ -112,7 +123,7 @@ def _summary(data, address):
             result.append("IPv4: not included")
     else:
         result.append("SRV: not included")
-    result.append("TXT: " + txt.get(instance, "none"))
+    result.append("TXT: " + _txt_marker(txt.get(instance, b"")))
     return "; ".join(result)
 
 
@@ -125,10 +136,60 @@ def _shape(label):
                             for p in parts[:6])
 
 
-def browse_http():
-    """One LAN question, no host filter, direct queries or API connections."""
+def _browse_packets(sock):
+    """Four queries on one socket. Incoming traffic never restarts the clock."""
+    start = time.monotonic()
+    for end in (1, 3, 7, 15):
+        if time.monotonic() >= start + end:
+            continue
+        sock.sendto(QUERY, GROUP)
+        while (remaining := start + end - time.monotonic()) > 0:
+            sock.settimeout(remaining)
+            try:
+                data, source = sock.recvfrom(9000)
+            except (TimeoutError, socket.timeout):
+                break
+            if source[1] != GROUP[1]:
+                continue
+            try:
+                records = _records(data)
+            except (IndexError, ValueError, struct.error):
+                continue
+            yield time.monotonic() - start, socket.inet_aton(source[0]), records
+
+
+def _detail(raw):
+    # Device strings can include a literal address or terminal control characters.
+    text = raw.decode("utf-8", "replace")
+    return ascii(re.sub(r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}", "[IP]", text))
+
+
+def _txt_details(data):
+    fields = []
+    for key, value in _txt_fields(data):
+        if key in (b"brand", b"vendor", b"manufacturer", b"model", b"product", b"device",
+                   b"version", b"ver", b"fw", b"firmware", b"type", b"api", b"md"):
+            fields.append(_detail(key + b"=" + value))
+        else:
+            fields.append(f"{_detail(key)} ({len(value)} bytes)")
+    return ", ".join(fields) or ("empty" if data else "none")
+
+
+def _service_details(names, service, data):
+    name, ttl = names
+    lines = [f"  Instance: {_detail(name)}; PTR TTL: {ttl}s"]
+    if service:
+        _, port, target = service
+        lines.append(f"  Host: {_detail(target)}; port: {port}")
+    lines.append("  TXT: " + _txt_details(data))
+    return "\n".join(lines)
+
+
+def browse_http(known=(), *, direct=False):
+    """Browse every sender. Supplied IPs are only used after the listen window."""
     print("### Local HTTP discovery")
     replies = {}
+    sightings = defaultdict(list)
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
@@ -138,58 +199,89 @@ def browse_http():
             try:
                 sock.bind(("", GROUP[1]))
             except OSError:
-                # A system responder may own 5353 exclusively. Ask from an
-                # ephemeral port for unicast replies instead (RFC 6762, 5.1).
+                # A system responder may own 5353 exclusively. Request unicast replies.
                 sock.bind(("", 0))
                 print("- One-shot mode: local mDNS port busy")
             else:
                 membership = socket.inet_aton(GROUP[0]) + bytes(4)
                 sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, membership)
-            sock.sendto(QUERY, GROUP)
-            stop = time.monotonic() + 4
-            while (remaining := stop - time.monotonic()) > 0:
-                sock.settimeout(remaining)
-                data, source = sock.recvfrom(9000)
-                if source[1] != GROUP[1]:
-                    continue
-                try:
-                    instances, services, txt, hosts = _records(data)
-                except (IndexError, ValueError, struct.error):
-                    continue
+            for elapsed, sender, records in _browse_packets(sock):
+                instances, services, txt, hosts = records
                 # Merge repeated and split answers only within the same responder.
-                names, endpoints, markers, addresses = replies.setdefault(source[0], (set(), {}, {}, {}))
+                names, endpoints, fields, addresses = replies.setdefault(sender, ({}, {}, {}, {}))
                 names.update(instances)
                 endpoints.update(services)
-                markers.update(txt)
+                fields.update(txt)
                 for host, ips in hosts.items():
                     addresses.setdefault(host, set()).update(ips)
-    except (TimeoutError, socket.timeout):
-        pass
+                for instance in instances:
+                    sightings[sender, instance].append(elapsed)
     except OSError:
         print("- Discovery unavailable. Check local network access.")
         raise SystemExit(1) from None
+
+    labels = {ip: f"GHL {i}" for i, ip in enumerate(known, 1)}
+    _report(replies, sightings, labels)
+    if direct:
+        print("\n### Direct mDNS (not multicast discoveries)")
+        for ip, label in labels.items():
+            result = check_http_service(socket.inet_ntoa(ip), time.monotonic() + 1, private=True)
+            print(f"{label}:\n{result}")
+
+
+def _report(replies, sightings, labels):
+    matched = set()
+    details = []
     rows = Counter()
-    for sender, (instances, services, txt, hosts) in replies.items():
-        for instance in instances:
-            host_shape = port = match = "-"
-            if instance in services:
-                host, number = services[instance]
-                host_shape = _shape(host[0])
-                port = str(number) if number in (80, 443) else "other"
-                if host in hosts:
-                    match = "yes" if socket.inet_aton(sender) in hosts[host] else "no"
-            rows[_shape(instance[0]), host_shape, port, txt.get(instance, "none"), match] += 1
-    if not rows:
+    for (sender, instance), times in sightings.items():
+        names, services, txt, hosts = replies[sender]
+        data = txt.get(instance, b"")
+        host_shape = port = match = "-"
+        ips = set()
+        if instance in services:
+            host, number, _ = services[instance]
+            host_shape = _shape(host[0])
+            port = str(number) if number in (80, 443) else "other"
+            ips = hosts.get(host, set())
+            if ips:
+                match = "yes" if sender in ips else "no"
+        row = (_shape(instance[0]), host_shape, port, _txt_marker(data), match)
+        if labels:
+            origin = labels.get(sender, "other")
+            advertised = ", ".join(labels[ip] for ip in labels if ip in ips)
+            advertised = advertised or ("other" if ips else "-")
+            row += (origin, advertised)
+            hits = labels.keys() & (ips | {sender})
+            if hits:
+                matched.update(hits)
+                details.append(f"Sender: {origin}; advertised: {advertised}")
+                details.append(_service_details(names[instance], services.get(instance), data))
+                observed = ", ".join(f"{t:.2f}" for t in times[:12])
+                details.append(f"  PTR replies: {len(times)}; times (s): {observed}")
+        rows[row] += 1
+
+    print(f"- HTTP services observed: {len(sightings)} (15 seconds)")
+    if rows:
+        columns = ["Count", "Instance pattern", "Host pattern", "HTTP port", "TXT marker",
+                   "IPv4 matched sender"]
+        if labels:
+            columns += ["Known sender", "Known advertised IPv4"]
+        print("\n| " + " | ".join(columns) + " |")
+        print("|" + "---|" * len(columns))
+        for row, count in sorted(rows.items()):
+            print(f"| {count} | {' | '.join(row)} |")
+    else:
         print("- No HTTP services observed. Discovery is inconclusive.")
-        return
-    print(f"- HTTP services observed: {sum(rows.values())}")
-    print("\n| Count | Instance pattern | Host pattern | HTTP port | TXT marker | IPv4 matched sender |")
-    print("|---|---|---|---|---|---|")
-    for row, count in sorted(rows.items()):
-        print(f"| {count} | {' | '.join(row)} |")
+    if labels:
+        print("\n### Private controller comparison")
+        for ip, label in labels.items():
+            if ip not in matched:
+                print(f"{label}: no matching HTTP service observed")
+        for line in details:
+            print(line)
 
 
-def check_http_service(address, deadline, *, multicast=False):
+def check_http_service(address, deadline, *, multicast=False, private=False):
     """Direct or one-shot multicast DNS (RFC 6762, sections 5.5 and 5.1)."""
     peer = (str(address), 5353)
     stop = min(deadline, time.monotonic() + (2 if multicast else 1))
@@ -213,7 +305,7 @@ def check_http_service(address, deadline, *, multicast=False):
                 if source != peer:
                     continue
                 try:
-                    return _summary(data, address)
+                    return _summary(data, address, private=private)
                 except (IndexError, ValueError, struct.error):
                     result = "no matching reply"
     except (TimeoutError, socket.timeout):

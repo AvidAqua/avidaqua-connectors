@@ -2,22 +2,18 @@
 
 If asked to help with discovery, collect evidence first. No driver or PR yet.
 
-1. Use the latest `main` from AvidAqua/avidaqua-connectors. Ask the owner
-   for permission to browse HTTP services on their LAN by mDNS.
-2. Run `py lab.py discover` on Windows (`python3 lab.py discover` on
-   macOS/Linux). No IP, API, install or controller connection needed.
-   Keep the entire sanitized table, including unrecognized patterns. Do
-   not assume any service is a controller or connect to discovered hosts.
-3. For the optional coexistence test, confirm that other API clients are
-   idle. Only for this separate test, ask the owner for a known controller
-   IP. With permission, use the README's isolated environment and run
-   `lab.py probe <IP> --coexist` once. Do not stop services,
+1. Use the latest `main`. Confirm permission for a 15-second mDNS browse.
+   Ask for the current local addresses of any known controllers and whether
+   the owner wants one direct mDNS question per listed controller as well.
+2. On Windows run `py lab.py discover --known <IP1> <IP2> --direct` once
+   (`python3` on macOS/Linux). Substitute only owner-provided local IPs.
+   Omit `--direct` for local comparison only. Without IPs use `py lab.py discover`.
+3. Give the full output to the owner for private review, including unknown
+   rows and any missing matches. Only the first table is for public issues.
+   Do not count direct replies as multicast discoveries.
+4. No sensor or coexistence test is needed for discovery. Only run those
+   separately if requested, following the README. Do not stop services,
    change settings, retry failures or use an away address.
-4. No sensor report is needed for these tests. If requested separately,
-   `--report` uses one TCP session. Only fill in types and units that the
-   owner verifies in GHL Connect. Never rescale pH by guessing.
-5. Give the owner the sanitized output to review for issue #1. Leave out
-   commands, IPs, names, serials, screenshots, exceptions and raw logs.
 
 # Connector work
 

@@ -20,10 +20,21 @@ the controller's LAN, run:
 python3 lab.py discover
 ```
 
-This asks for `_http._tcp.local` over mDNS and listens for four seconds.
-The report groups matching patterns, including unknown services. It hides
-names and addresses. `text` stands for letters and `#` for digits. Counts
-are services, not confirmed controllers. Silence is inconclusive.
+This asks for `_http._tcp.local` four times in 15 seconds. The table includes
+unknown services. `text` stands for letters and `#` for digits. Counts are
+services, not confirmed controllers.
+
+**To compare known controllers**, use their local IPs instead of these examples:
+
+```sh
+python3 lab.py discover --known 192.168.1.42 192.168.1.43
+```
+
+The probe labels the addresses `GHL 1`, `GHL 2`, etc. in the order given.
+It checks both who sent the reply and which address the service advertised.
+This comparison is local. Add `--direct` to also send one mDNS question to
+each listed controller after the multicast test. Direct replies are separate.
+Keep the detailed section private: it includes service names and hostnames.
 
 **For sensor readings**, enable [read-only GHL API access](https://www.aquariumcomputer.com/software/ghl-api/)
 (ProfiLux 4 firmware **7.52+** for serial number reads, ESP WiFi firmware

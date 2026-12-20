@@ -433,6 +433,18 @@ def test(folder):
     subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests"], cwd=ROOT, check=True)
 
 
+def local_address(host):
+    try:
+        address = ipaddress.IPv4Address(host)
+    except ipaddress.AddressValueError:
+        raise ValueError("use a local IPv4 address without a port") from None
+    if not (address.is_loopback or address.is_link_local or any(
+            address in ipaddress.ip_network(net)
+            for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))):
+        raise ValueError("use a local IPv4 address")
+    return address
+
+
 def live(args, folder):
     if not 1 <= args.port <= 65535:
         raise ValueError("port must be in 1..65535")
@@ -440,14 +452,7 @@ def live(args, folder):
         raise ValueError("sensor index must be non-negative")
     if args.command == "live" and args.record and args.record.resolve().is_relative_to(ROOT):
         raise ValueError("record outside this repository; raw captures contain private data")
-    try:
-        address = ipaddress.IPv4Address(args.host)
-    except ipaddress.AddressValueError:
-        raise ValueError("use a local IPv4 address without a port") from None
-    if not (address.is_loopback or address.is_link_local or any(
-            address in ipaddress.ip_network(net)
-            for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))):
-        raise ValueError("use a local IPv4 address")
+    address = local_address(args.host)
     if args.command == "probe" and (args.report or args.discover or args.coexist):
         print("### ProfiLux read-only report")
         if args.discover or args.report:
@@ -505,7 +510,11 @@ def live(args, folder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("discover", help="browse local HTTP services by mDNS, no IP or API needed")
+    discover = commands.add_parser("discover", help="browse local HTTP services by mDNS for 15 seconds")
+    discover.add_argument("--known", nargs="+", metavar="IP", default=[],
+                          help="compare known controller IPs locally and include private service details")
+    discover.add_argument("--direct", action="store_true",
+                          help="also ask each --known controller once by direct mDNS after browsing")
     commands.add_parser("test", help="build and replay every connector")
     replay_cmd = commands.add_parser("replay", help="check one offline transcript")
     replay_cmd.add_argument("connector")
@@ -529,7 +538,12 @@ def main():
         cmd.add_argument("--port", default=10002, type=int)
     args = parser.parse_args()
     if args.command == "discover":
-        return browse_http()
+        known = [local_address(ip).packed for ip in args.known]
+        if len(set(known)) != len(known):
+            parser.error("give each known controller address only once")
+        if args.direct and not known:
+            parser.error("--direct requires --known")
+        return browse_http(known, direct=args.direct)
     if args.command == "probe" and args.discover and args.sensor is not None:
         parser.error("use --discover alone or with --report or --coexist")
     with tempfile.TemporaryDirectory() as temp:

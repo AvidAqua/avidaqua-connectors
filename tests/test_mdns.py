@@ -6,7 +6,7 @@ import struct
 import sys
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from unittest.mock import patch
 
@@ -36,23 +36,104 @@ def response():
 
 
 class DiscoveryTests(unittest.TestCase):
-    def browse(self, *responses, busy=False):
-        with patch.object(sys, "argv", ["lab.py", "discover"]), \
+    def browse(self, *responses, busy=False, known=(), direct=False):
+        argv = ["lab.py", "discover"]
+        if known:
+            argv.extend(["--known", *known])
+        if direct:
+            argv.append("--direct")
+        now = 0.0
+        sent = []
+        packets = iter(responses)
+
+        def receive(size):
+            nonlocal now
+            packet = next(packets, None)
+            if packet is None:
+                now += sock.settimeout.call_args.args[0]
+                raise socket.timeout("PRIVATE")
+            now += 0.05
+            return packet
+
+        with patch.object(sys, "argv", argv), patch("lab_mdns.time.monotonic", lambda: now), \
                 patch("lab_mdns.socket.socket") as udp, \
                 patch("lab.socket.create_connection") as tcp, redirect_stdout(StringIO()) as report:
             sock = udp.return_value.__enter__.return_value
             if busy:
                 sock.bind.side_effect = [OSError("PRIVATE"), None]
-            sock.recvfrom.side_effect = [*responses, socket.timeout("PRIVATE")]
+            sock.recvfrom.side_effect = receive
+            sock.sendto.side_effect = lambda query, dest: sent.append((now, query, dest))
             lab.main()
             tcp.assert_not_called()
-            udp.assert_called_once_with(socket.AF_INET, socket.SOCK_DGRAM)
+            self.assertEqual(udp.call_count, 1 + (len(known) if direct else 0))
+            udp.assert_called_with(socket.AF_INET, socket.SOCK_DGRAM)
             sock.connect.assert_not_called()
-            sock.sendto.assert_called_once_with(QUERY, ("224.0.0.251", 5353))
+            self.assertEqual(sent[:4], [(t, QUERY, ("224.0.0.251", 5353)) for t in (0, 1, 3, 7)])
+            if direct:
+                self.assertEqual([s[1:] for s in sent[4:]], [(QUERY, (ip, 5353)) for ip in known])
+                self.assertEqual(sent[4][0], 15)
+            else:
+                self.assertEqual(len(sent), 4)
+                self.assertEqual(now, 15)
             if not busy:
                 sock.setsockopt.assert_any_call(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
                                                 socket.inet_aton("224.0.0.251") + bytes(4))
         return report.getvalue()
+
+    def test_matches_sender_and_advertised_ip_separately_across_quiet_intervals(self):
+        known = ["192.168.4.42", "192.168.4.43", "192.168.4.44"]
+        packet = response()[:-4] + socket.inet_aton(known[1])
+        peer = (known[0], 5353)
+        report = self.browse(None, (packet, peer), None, None, (packet, peer),
+                             (response(), PEER), known=known)
+        self.assertIn("HTTP services observed: 2", report)
+        self.assertIn("| GHL 1 | GHL 2 |", report)
+        self.assertIn("GHL 3: no matching HTTP service observed", report)
+        self.assertIn("PTR replies: 2; times (s): 1.05, 7.05", report)
+        self.assertIn("Instance: 'GHL-PRIVATE'; PTR TTL: 10s", report)
+        self.assertIn("Host: 'ProfiLux-HOME.local'; port: 80", report)
+        self.assertIn("brand=GHL", report)
+        self.assertIn("'name' (6 bytes)", report)
+        for private in (*known, PEER[0], "SECRET"):
+            self.assertNotIn(private, report)
+
+    def test_known_sender_does_not_require_an_a_record_and_addresses_in_names_are_hidden(self):
+        known = "192.168.1.42"
+        label = known.encode()
+        header = struct.pack("!6H", 0, 0x8400, 0, 1, 0, 0)
+        packet = header + record(QUESTION[:-4], 12, bytes([len(label)]) + label + PTR)
+        report = self.browse((packet, (known, 5353)), known=[known])
+        self.assertIn("| GHL 1 | - |", report)
+        self.assertIn("Instance: '[IP]'", report)
+        self.assertNotIn(known, report)
+
+    def test_known_ip_is_a_comparison_not_a_filter(self):
+        report = self.browse((response(), PEER), known=["10.1.2.3"])
+        self.assertIn("HTTP services observed: 1", report)
+        self.assertIn("GHL 1: no matching HTTP service observed", report)
+        self.assertNotIn("PRIVATE", report)
+        self.assertNotIn("10.1.2.3", report)
+
+    def test_optional_direct_answers_never_count_as_multicast(self):
+        known = ["192.168.4.42", "192.168.4.43"]
+        packet = response()[:-4] + socket.inet_aton(known[0])
+        report = self.browse(None, None, None, None, (response(), PEER), (packet, (known[0], 5353)),
+                             known=known, direct=True)
+        multicast, direct = report.split("### Direct mDNS")
+        self.assertIn("HTTP services observed: 0", multicast)
+        self.assertIn("GHL 1: no matching HTTP service observed", multicast)
+        self.assertIn("GHL 1:\n  Instance: 'GHL-PRIVATE'", direct)
+        self.assertIn("GHL 2:\nno reply observed", direct)
+        self.assertNotIn("192.168.", report)
+
+    def test_invalid_known_input_does_not_send_or_echo(self):
+        for args in (["192.168.1.5:80"], ["192.168.1.5", "192.168.1.5"]):
+            with patch.object(sys, "argv", ["lab.py", "discover", "--known", *args]), \
+                    patch("lab_mdns.socket.socket") as udp, redirect_stderr(StringIO()) as err, \
+                    self.assertRaises((ValueError, SystemExit)) as stopped:
+                lab.main()
+            udp.assert_not_called()
+            self.assertNotIn("192.168.1.5", err.getvalue() + str(stopped.exception))
 
     def test_no_ip_discovery_groups_two_controllers_and_keeps_unknown_services(self):
         # One sender advertises two services; its retransmission must not double the count.
