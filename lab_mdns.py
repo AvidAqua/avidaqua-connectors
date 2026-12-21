@@ -46,6 +46,15 @@ def _marker(label):
     return "other"
 
 
+def _merge_txt(fields, owner, data):
+    # RFC 6763 section 6.1: both empty encodings mean no data. A later
+    # placeholder must not hide data already seen during this browse.
+    if data in (b"", b"\0"):
+        fields.setdefault(owner, b"")
+    else:
+        fields[owner] = data
+
+
 def _txt_fields(data):
     pos = 0
     while pos < len(data):
@@ -67,7 +76,7 @@ def _txt_marker(data):
             marker = _marker(value)
             if marker != "other":
                 return marker
-    return "empty" if data in (b"", b"\0") else "no brand marker"
+    return "no brand marker" if data else "empty"
 
 
 def _records(data):
@@ -100,7 +109,7 @@ def _records(data):
                 port, = struct.unpack_from("!H", data, start + 4)
                 services[owner] = (tuple(part.lower() for part in target), port, b".".join(target))
         elif kind == 16 and owner[1:] == HTTP:  # TXT
-            txt[owner] = data[start:pos]
+            _merge_txt(txt, owner, data[start:pos])
         elif kind == 1 and size == 4:  # A
             hosts.setdefault(owner, set()).add(data[start:pos])
 
@@ -202,7 +211,7 @@ def _txt_details(data):
             fields.append(_detail(key + b"=" + value))
         else:
             fields.append(f"{_detail(key)} ({len(value)} bytes)")
-    return ", ".join(fields) or "empty"
+    return ", ".join(fields) or ("unrecognized data" if data else "empty")
 
 
 def _service_details(names, service, data):
@@ -243,7 +252,8 @@ def browse_http(known=(), *, direct=False, identify=None):
                 names, endpoints, fields, addresses = replies.setdefault(sender, ({}, {}, {}, {}))
                 names.update(instances)
                 endpoints.update(services)
-                fields.update(txt)
+                for owner, value in txt.items():
+                    _merge_txt(fields, owner, value)
                 for host, ips in hosts.items():
                     addresses.setdefault(host, set()).update(ips)
                 for instance in instances:
@@ -275,8 +285,8 @@ def _identify(replies, labels, identify):
         names, services, txt, hosts = replies[sender]
         address = ipaddress.IPv4Address(sender)
         label = labels.get(sender, f"Device {index} ({_shape(min(names)[0])})")
-        if txt:
-            print(f"- {label}: skipped (HTTP TXT record present).")
+        if any(txt.values()):
+            print(f"- {label}: skipped (HTTP TXT data present).")
         elif not any(address in net for net in PRIVATE_LANS):
             print(f"- {label}: skipped (not a private LAN address).")
         elif not any(port == 80 and hosts.get(host) == {sender}

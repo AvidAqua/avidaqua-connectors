@@ -50,10 +50,10 @@ py -m venv .venv
 On macOS or Linux use `python3` instead of `py` and `.venv/bin/python`
 instead of `.venv\Scripts\python.exe`.
 
-After 15 seconds the probe skips devices with an HTTP TXT record, even an
-empty one. It requires port 80 and a private IPv4 address that matches the
-sender. Names do not matter. This filter can miss controllers. With more
-than eight candidates the probe stops before opening any WebSockets.
+The probe listens for 15 seconds. It checks devices with no HTTP TXT data
+(missing or empty record), port 80 and a private IPv4 address that matches
+the sender. Names do not matter. This filter can miss controllers. With
+more than eight candidates the probe stops before opening any WebSockets.
 
 The probe opens one WebSocket per candidate. Only after a GHL greeting and
 a single client count does it read switch channel 0 once. A match indicates

@@ -109,7 +109,7 @@ class DiscoveryTests(unittest.TestCase):
         a, b, other, txt = [f"192.168.4.{i}" for i in range(21, 25)]
         packets = []
         for ip in (a, other, txt, b, a):
-            packet = response(ip) if ip == txt else response(ip, txt=None)
+            packet = response(ip) if ip == txt else response(ip, txt={a: b"", b: b"\0"}.get(ip))
             if ip in (a, b):
                 packet = packet.replace(b"GHL-PRIVATE", b"KitchenTank").replace(
                     b"ProfiLux-HOME", b"MyHomeDisplay")
@@ -137,6 +137,7 @@ class DiscoveryTests(unittest.TestCase):
             route.assert_called_once_with("192.0.2.1")
             self.assertEqual([str(c.args[0]) for c in ws.call_args_list], [a, other, b])
             self.assertEqual(report.getvalue().count("ProfiLux-compatible"), 2)
+            self.assertIn("| 2 | text | text | 80 | empty | yes |", report.getvalue())
             self.assertIn("Device 2 (GHL-text): inconclusive", report.getvalue())
             for ip in (a, b, other, txt):
                 self.assertNotIn(ip, report.getvalue())
@@ -166,15 +167,27 @@ class DiscoveryTests(unittest.TestCase):
         for ip in (a, b, other, WIFI):
             self.assertNotIn(ip, report)
 
-    def test_identify_ignores_any_http_txt_even_empty_or_in_a_late_packet(self):
+    def test_identify_skips_nonempty_or_malformed_txt_even_in_a_late_packet(self):
         ip = "192.168.4.42"
         peer = (ip, 5353)
         header = struct.pack("!6H", 0, 0x8400, 0, 1, 0, 0)
-        for txt in (b"", b"\0", b"\x09brand=GHL", b"\x07other=1", b"\xff"):
+        for txt in (b"\x09brand=GHL", b"\x07other=1", b"\xff", b"\0\0"):
             late = header + record(b"\x0bGHL-PRIVATE" + QUESTION[:-4], 16, txt)
-            report = self.browse((response(ip, txt=None), peer), None, None, None,
+            report = self.browse((response(ip, txt=b"\0"), peer), None, None, None,
                                  (late, peer), identify=True)
-            self.assertIn("HTTP TXT record present", report)
+            self.assertIn("HTTP TXT data present", report)
+
+    def test_empty_txt_cannot_erase_data_in_the_same_or_a_later_packet(self):
+        ip = "192.168.4.42"
+        peer = (ip, 5353)
+        packet = response(ip)
+        for empty in (b"", b"\0"):
+            extra = record(b"\x0bGHL-PRIVATE" + PTR, 16, empty)
+            mixed = packet[:11] + b"\x04" + packet[12:] + extra
+            for packets in ([(mixed, peer)], [(packet, peer), (response(ip, txt=empty), peer)]):
+                report = self.browse(*packets, identify=True)
+                self.assertIn("HTTP TXT data present", report)
+                self.assertIn("| 80 | GHL | yes |", report)
 
     def test_identify_requires_matching_private_sender_port_and_ptr(self):
         a, b = "192.168.4.42", "192.168.4.43"
